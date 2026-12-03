@@ -16,17 +16,52 @@
 # Environment:
 #   GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL        bot identity (must be a pair)
 #   GIT_COMMITTER_NAME / GIT_COMMITTER_EMAIL  optional different committer (pair)
-#   AQM_CO_AUTHOR_NAME                        owner display name
-#                                             (default: Oladeji Famakinwa)
-#   AQM_CO_AUTHOR_EMAIL                       owner address; resolved through
+#   AWK_CO_AUTHOR_NAME / AQM_CO_AUTHOR_NAME   owner display name
+#                                             (default: OWNER_NAME from
+#                                             .agent-workflow.conf)
+#   AWK_CO_AUTHOR_EMAIL / AQM_CO_AUTHOR_EMAIL owner address; resolved through
 #                                             `gh api user` when unset
-#   AQM_EXPECTED_OWNER_LOGIN                  expected GitHub login (default: deji)
+#   AWK_EXPECTED_OWNER_LOGIN / AQM_EXPECTED_OWNER_LOGIN
+#                                             expected GitHub login (default:
+#                                             OWNER_LOGIN from
+#                                             .agent-workflow.conf)
 #
 # The bot email must end in `.invalid` and must not be a GitHub noreply address.
 # Examples: `t3-code@bots.invalid`, `claude-opus@bots.invalid`.
 
 set -u
 set -o pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CONF_FILE="$SCRIPT_REPO_ROOT/.agent-workflow.conf"
+
+# Read one KEY="VALUE" pair from .agent-workflow.conf. The file is data only
+# and is never sourced, so a value can never execute code.
+conf_get() {
+  _conf_key=$1
+  _conf_default=${2:-}
+  if [ ! -f "$CONF_FILE" ]; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*${_conf_key}[[:space:]]*=" "$CONF_FILE"; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  _conf_value=$(sed -n "s/^[[:space:]]*${_conf_key}[[:space:]]*=[[:space:]]*//p" "$CONF_FILE" | tail -n 1)
+  case "$_conf_value" in
+    \"*\")
+      _conf_value=${_conf_value#\"}
+      _conf_value=${_conf_value%\"}
+      ;;
+    \'*\')
+      _conf_value=${_conf_value#\'}
+      _conf_value=${_conf_value%\'}
+      ;;
+  esac
+  printf '%s' "$_conf_value"
+}
 
 usage() {
   cat <<'USAGE'
@@ -39,10 +74,10 @@ usage:
 Environment:
   GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL        bot identity (must be a pair)
   GIT_COMMITTER_NAME / GIT_COMMITTER_EMAIL  optional different committer (pair)
-  AQM_CO_AUTHOR_NAME                        owner display name
-  AQM_CO_AUTHOR_EMAIL                       owner address; resolved through
+  AWK_CO_AUTHOR_NAME                        owner display name
+  AWK_CO_AUTHOR_EMAIL                       owner address; resolved through
                                             `gh api user` when unset
-  AQM_EXPECTED_OWNER_LOGIN                  expected GitHub login (default: deji)
+  AWK_EXPECTED_OWNER_LOGIN                  expected GitHub login
 
 The bot email must end in `.invalid` and must not be a GitHub noreply address.
 Examples: `t3-code@bots.invalid`, `claude-opus@bots.invalid`.
@@ -72,7 +107,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP
 
 new_tmp() {
-  mktemp "${TMPDIR:-/tmp}/aqm-agent-commit-$1.XXXXXX"
+  mktemp "${TMPDIR:-/tmp}/agent-workflow-commit-$1.XXXXXX"
 }
 
 while [ $# -gt 0 ]; do
@@ -239,19 +274,22 @@ validate_bot_email "$committer_email" "committer"
 
 # --- owner co-author ------------------------------------------------------
 
-owner_name=${AQM_CO_AUTHOR_NAME:-Oladeji Famakinwa}
-owner_email=${AQM_CO_AUTHOR_EMAIL:-}
+conf_owner_name=$(conf_get OWNER_NAME "Repository Owner")
+conf_owner_login=$(conf_get OWNER_LOGIN "")
+
+owner_name=${AWK_CO_AUTHOR_NAME:-${AQM_CO_AUTHOR_NAME:-$conf_owner_name}}
+owner_email=${AWK_CO_AUTHOR_EMAIL:-${AQM_CO_AUTHOR_EMAIL:-}}
+expected_login=${AWK_EXPECTED_OWNER_LOGIN:-${AQM_EXPECTED_OWNER_LOGIN:-$conf_owner_login}}
 
 if [ -z "$owner_email" ]; then
-  gh_out=$(gh api user --jq '[.id, .login] | @tsv' 2>/dev/null) || die "cannot resolve the owner co-author: set AQM_CO_AUTHOR_EMAIL, or authenticate gh so 'gh api user' works"
+  gh_out=$(gh api user --jq '[.id, .login] | @tsv' 2>/dev/null) || die "cannot resolve the owner co-author: set AWK_CO_AUTHOR_EMAIL, or authenticate gh so 'gh api user' works"
   gh_id=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $1 }')
   gh_login=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $2 }')
   case "$gh_id" in
     ''|*[!0-9]*) die "gh api user did not return a numeric account id" ;;
   esac
   [ -n "$gh_login" ] || die "gh api user did not return a login"
-  expected_login=${AQM_EXPECTED_OWNER_LOGIN:-deji}
-  if [ "$gh_login" != "$expected_login" ]; then
+  if [ -n "$expected_login" ] && [ "$gh_login" != "$expected_login" ]; then
     die "gh account '$gh_login' is not the expected owner '$expected_login'; refusing to attribute the commit"
   fi
   owner_email="${gh_id}+${gh_login}@users.noreply.github.com"
@@ -272,11 +310,11 @@ if ! git interpret-trailers --if-exists addIfDifferent --where end \
   die "cannot append the Co-authored-by trailer"
 fi
 
-# Never allow ambient skip flags to bypass the commit-msg guard.
-unset AQM_SKIP_ISSUE_REF AQM_SKIP_ATTRIBUTION
+# Never allow ambient skip flags or UI-evidence overrides to bypass the
+# commit-msg guard: the repository's own configured gates always apply.
+unset AWK_SKIP_ISSUE_REF AWK_SKIP_ATTRIBUTION AQM_SKIP_ISSUE_REF AQM_SKIP_ATTRIBUTION
+unset AWK_UI_EVIDENCE_ENABLED AWK_UI_PATH_REGEX AQM_UI_EVIDENCE_ENABLED AQM_UI_PATH_REGEX
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-SCRIPT_REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 REPO_TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
 
 # Validate the composed message directly with the tracked commit-msg hook so

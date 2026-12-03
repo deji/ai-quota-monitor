@@ -60,4 +60,4 @@ Thumbs.db
 scratch/
 
 # Local before-screenshot receipts. The images stay out of git.
-.aqm-ui-evidence/
+.agent-ui-evidence/

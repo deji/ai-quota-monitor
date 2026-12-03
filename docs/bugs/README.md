@@ -24,7 +24,7 @@ Every bug or feature in `ai-quota-monitor` **must** be filed as a GitHub Issue f
 
 ## Commits, titles, and the workflow gate
 
-- Commit with `Refs #<n>`. Never write a GitHub auto-closing keyword (`Closes`, `Fixes`, `Resolves`, …) in a commit, PR body, or comment: `.githooks/commit-msg` rejects it (even on merges and when `AQM_SKIP_ISSUE_REF=1`) and `scripts/check-title.sh` rejects it in PR bodies and `base..head` commits. The issue closes only through `close` after `verify`.
+- Commit with `Refs #<n>`. Never write a GitHub auto-closing keyword (`Closes`, `Fixes`, `Resolves`, …) in a commit, PR body, or comment: `.githooks/commit-msg` rejects it (even on merges and when `AWK_SKIP_ISSUE_REF=1`) and `scripts/check-title.sh` rejects it in PR bodies and `base..head` commits. The issue closes only through `close` after `verify`.
 - Agents commit through `./scripts/agent-commit.sh` with an `<agent>@bots.invalid` identity; it appends the owner `Co-authored-by:` trailer, allowlists only safe `git commit` flags, and enforces `.githooks/commit-msg`.
 - `./scripts/test-workflow.sh` runs the whole workflow offline (stub `gh`, no network): attribution, `Refs #<n>`, no auto-close, agent commits, UI before-shot receipt, and the title gate. It is wired into `./scripts/verify-all.sh` and CI.
 

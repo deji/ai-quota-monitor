@@ -10,9 +10,14 @@ fi
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$HOME/.local/bin:$ANDROID_HOME/platform-tools:$PATH"
 
-echo "==> [1/5] Verifying git hooks path & pre-commit secret guard..."
+echo "==> [1/5] Verifying git hooks path, pre-commit secret guard & kit state..."
 git config core.hooksPath .githooks
 sh .githooks/pre-commit
+if command -v agent-workflow-migrate >/dev/null 2>&1; then
+  agent-workflow-migrate check .
+else
+  echo "note: agent-workflow-migrate is not on PATH; skipping the kit drift check."
+fi
 
 echo "==> [2/5] Running Mac Collector, Repo Hygiene & Workflow Test Suites..."
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
@@ -75,8 +80,11 @@ REQUIRED_DOCS=(
   "docs/bugs/index.md"
   "docs/status.md"
   "docs/workers.md"
+  "docs/agent-workflow.md"
+  ".agent-workflow.conf"
   ".agents/skills/orca-quota-engineering/SKILL.md"
   "scripts/gh-issue-workflow.sh"
+  "scripts/gh-triage.py"
   "scripts/review-plan-and-code.sh"
   "scripts/deploy-pixel8pro.sh"
   "scripts/agent-commit.sh"
@@ -91,7 +99,7 @@ for doc in "${REQUIRED_DOCS[@]}"; do
     exit 1
   fi
 done
-for script in "scripts/gh-issue-workflow.sh" "scripts/review-plan-and-code.sh" "scripts/deploy-pixel8pro.sh" "scripts/agent-commit.sh" "scripts/check-title.sh" "scripts/test-workflow.sh"; do
+for script in "scripts/gh-issue-workflow.sh" "scripts/gh-triage.py" "scripts/review-plan-and-code.sh" "scripts/deploy-pixel8pro.sh" "scripts/agent-commit.sh" "scripts/check-title.sh" "scripts/test-workflow.sh"; do
   if [[ ! -x "$script" ]]; then
     echo "ERROR: $script must be executable" >&2
     exit 1

@@ -1,6 +1,6 @@
 ---
 name: orca-quota-engineering
-description: Project-specific architecture, multi-agent orchestration workflow (coordinator gate in AGENTS.md covering T3 Code `delegate_task` and Orca `orca` workers, quota-routed planner, opencode2 implementer, and the other expensive planner as reviewer), agent attribution and title gates, cross-language AES-256-GCM relay invariants, provider wire parsing rules, and verification gates for ai-quota-monitor. Use whenever planning, implementing, testing, or reviewing changes in this repository.
+description: Project-specific architecture, worker file ownership/acceptance gates/deploy (coordinated through the global t3-cheap-workers and orca-cheap-workers skills), the kit-managed Issue-First workflow (five stages incl. LESSONS, .agent-workflow.conf, gh-triage), agent attribution and title gates, cross-language AES-256-GCM relay invariants, provider wire parsing rules, and verification gates for ai-quota-monitor. Use whenever planning, implementing, testing, or reviewing changes in this repository.
 ---
 
 # Orca Quota Engineering Skill (`ai-quota-monitor`)
@@ -9,27 +9,29 @@ Use this skill whenever planning, modifying, testing, or reviewing `collector/`,
 
 ## 1. Mandatory Multi-Agent Orchestration Workflow (T3 Code & Orca)
 
-All non-trivial work goes through the coordinator gate in [`AGENTS.md`](../../../AGENTS.md) and the active global skill (`t3-cheap-workers` in T3 Code; `orca-cheap-workers` in Orca):
+Non-trivial work is coordinated through the harness's global skill — `t3-cheap-workers` in T3 Code, `orca-cheap-workers` in Orca. Those skills own model choice, quota, effort, review pairing, and the closeout guard; this repository adds only the specifics:
 
-- **T3 Code (`t3-cheap-workers`, `delegate_task`):** Coordinator (`antigravity/gemini-4-neon` or `grok/grok-4.7`) writes the plan itself and delegates Implement (`opencode/opencode-go/deepseek-v4.1-flash` `{"variant":"high"}` → `antigravity/gemini-4-hydrogen` → `grok/grok-4.7`) and Review (opposite top-tier model, else cheap non-author fallback). Quota comes from `~/.t3/caches/{opencode,antigravity,grok}.json` (`< 80%` available; Antigravity/Grok `<= 50%` → `high`, `> 50%` and `< 80%` → `medium`; never `xhigh`). Sequential implement → review uses `isolation: "shared"`; parallel independent tasks use `isolation: "worktree"`.
-- **Orca (`orca-cheap-workers`, `orca` CLI):** Coordinator checks `orca account list --json` (`status == "ok"`, `usedPercent < 80`) and dispatches Plan (Hydrogen/Argon/Grok high), Implement (`opencode2` with no `--model`/`--effort`), and Review (opposite expensive planner) into one worktree per issue. Pre-trust new worktrees in `~/.grok/trusted_folders.toml` for Grok CLI workers; use `--type dispatch` with `orca orchestration send`.
+- **One branch/worktree per issue, one writer at a time.** A dispatched child does its own task and starts no further workers. File ownership, acceptance gates, and deploy steps live in [`docs/workers.md`](../../../docs/workers.md); the workflow reference is [`docs/agent-workflow.md`](../../../docs/agent-workflow.md).
 - **Fast Worker Verification & Watchdog Budget (`APP-TEST1`):**
   - Delegated implementers run **fast compile + targeted unit tests** for the files they touched (e.g. `python3 -m unittest`, `./gradlew --no-daemon compileDebugKotlin testDebugUnitTest --tests "*NewTest*"`), **never** full `lintDebug`, unfiltered `testDebugUnitTest`, `assembleDebug`, or full `./scripts/verify-all.sh`. Workers must never bisect `main`, spawn extra worktrees, or thrash on an unrelated pre-existing test failure/hang — report it immediately to the coordinator.
   - The coordinator owns the single heavyweight `./scripts/verify-all.sh` pass, always attaches a `120s` `schedule` watchdog (`TimerCondition: "<taskId>"`) whenever a coordinator `run_command` backgrounds and the turn yields, and captures `jstack <pid>` before killing/retrying any hang.
 
 ### GitHub Issue-First Lifecycle (`scripts/gh-issue-workflow.sh`) & Review Gates
+
+The kit (1.9.0) owns the loop; settings are data in `.agent-workflow.conf`, and stage 0 triage is `scripts/gh-triage.py`.
 1. **Gate 0 — Issue + `## [PLAN]` (before code):**
    ```bash
    ./scripts/gh-issue-workflow.sh create "[t3-code] <title>" "<description>" "enhancement"
    ./scripts/gh-issue-workflow.sh comment <issue> plan "<plan>" --agent t3-code --model gemini-4-neon --effort high
-   # Plan must contain exactly one line: UI evidence: before-and-after  OR  UI evidence: none
+   # UI evidence is on for this repo: the plan says exactly one of
+   # "UI evidence: before-and-after" or "UI evidence: none".
    ```
 2. **Gate 1 — Plan Review:** Required before implementation on major architectural/UX features (or owner-approved design rounds recorded in `## [PLAN]`).
 3. **Gate 2 — Implementation, Testing & Review:**
-   - For `UI evidence: before-and-after`, capture & register `before-shot <issue> --attach "$TMPDIR/before.png#Before: ..."` **before** editing UI files.
+   - For `UI evidence: before-and-after`, capture & register `before-shot <issue> --attach "$TMPDIR/before.png#Before: ..."` **before** editing UI files (receipt under `.agent-ui-evidence/`).
    - Commit via `./scripts/agent-commit.sh` (`<agent>@bots.invalid` + owner `Co-authored-by:` trailer, `Refs #<issue>`, **never** auto-closing keywords like `Closes`/`Fixes`/`Resolves`).
    - Post attributed `## [IMPLEMENTATION]`, `## [TESTING]` (with Before + After attachments when UI changed, or `No emulator UI was exercised.` for non-UI changes), and non-author `## [REVIEW]`.
-4. **Gate 3 — Cross-System Review & Close:** Verify cross-system contract whenever touching both `collector/` and `app/`, then run `./scripts/gh-issue-workflow.sh close <issue>` (runs `verify` first).
+4. **Gate 3 — Lessons, Cross-System Review & Close:** Verify the cross-system contract whenever touching both `collector/` and `app/`, post `## [LESSONS]` (each lesson encoded as far left as possible, or `No new lessons: <reason>`), then run `./scripts/gh-issue-workflow.sh close <issue>` (runs `verify` first).
 
 ---
 
@@ -49,7 +51,7 @@ Read [`references/invariants.md`](./references/invariants.md) for the complete s
 
 ## 3. Standard Verification Gate (`scripts/verify-all.sh`)
 
-Before completing any task or merging any branch, run:
+The coordinator runs this before merging any branch (implementers run targeted tests only):
 
 ```bash
 ./scripts/verify-all.sh

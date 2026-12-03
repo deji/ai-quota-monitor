@@ -1,0 +1,54 @@
+#!/bin/sh
+# .githooks/pre-commit.d/10-repo-hygiene — repository-owned pre-commit checks
+# for the two gates the kit hooks no longer carry:
+#
+# 1. The stricter forbidden-name policy this repository had before the kit
+#    migration: nested `config.{json,yaml,yml}` (common secret carriers) and
+#    `*.crt`, `*.cer`, `*.der`, `*.log` files at any depth, compared
+#    case-insensitively by basename.
+# 2. The repo-wide hygiene suite that used to run from the hand-rolled
+#    pre-push hook. The kit's pre-push has no extension point, so a clean push
+#    no longer runs either check. CI runs the whole-tree, case-insensitive
+#    test_no_forbidden_files_exist on push and pull request to main, and
+#    verify-all.sh runs it locally (deji/agent-skills#19 tracks a kit hook).
+#
+# The kit runs every executable file here from the repository root with no
+# arguments; a non-zero exit refuses the commit. Keep it POSIX sh.
+set -e
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+cd "$REPO_ROOT"
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -n "$staged" ]; then
+  while IFS= read -r file; do
+    if [ -z "$file" ]; then
+      continue
+    fi
+    base=$(basename "$file")
+    lower_base=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+    case "$lower_base" in
+      config.yaml|config.yml|config.json|*.crt|*.cer|*.der|*.log)
+        echo "pre-commit: refusing forbidden config, certificate, or log file: $file" >&2
+        exit 1
+        ;;
+    esac
+  done <<STAGED_NAMES
+$staged
+STAGED_NAMES
+fi
+
+if [ -d collector/tests ]; then
+  # git push exports GIT_DIR into hooks. Leave it set and the hygiene fixtures
+  # commit and diff the real repository instead of their temp repos.
+  # agent-commit.sh exports the bot identity (GIT_AUTHOR_*/GIT_COMMITTER_*);
+  # leave it set and every fixture commit is "bot-authored" and refused.
+  if ! env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX \
+      -u GIT_OBJECT_DIRECTORY -u GIT_COMMON_DIR -u GIT_NAMESPACE \
+      -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_AUTHOR_DATE \
+      -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL -u GIT_COMMITTER_DATE \
+      PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -p "test_repo_hygiene.py"; then
+    echo "pre-commit: repository hygiene suite failed; refusing the commit." >&2
+    exit 1
+  fi
+fi

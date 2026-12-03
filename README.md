@@ -21,7 +21,7 @@ A high-craft, **100% native Android application** (Kotlin + Jetpack Compose, Mat
   - **Offline-Mac Fallback (AES-256-GCM Gist Relay)**: Every collection cycle encrypts the normalized v1 snapshot with a 256-bit key (`AES-256-GCM`, 12-byte random nonce, 16-byte authentication tag) and publishes `quota_snapshot.enc.json` to GitHub Gist, readable via a **Direct Raw Gist URL** (`gist.githubusercontent.com/...`) or authenticated GitHub API (`api.github.com/gists/{id}`).
 - **Hardened Security & Public-Repo Hygiene**:
   - Android secrets (`tailscale_token`, `gist_key`, `github_token`) are encrypted at rest via `AndroidKeyStore` (`KeystoreSecretStore`, fail-closed) with `android:allowBackup="false"`.
-  - Multi-stage Git hooks ([`.githooks/pre-commit`](.githooks/pre-commit), [`.githooks/commit-msg`](.githooks/commit-msg), and [`.githooks/pre-push`](.githooks/pre-push)) and automated repo hygiene tests ([`collector/tests/test_repo_hygiene.py`](collector/tests/test_repo_hygiene.py)) block tokens, PEM private keys, nested config/secret files, APK/keystore binaries, oversized files (`> 5 MB`), unresolved merge conflict markers, non-synthetic emails, and `/Users/<username>` or `/home/<username>` paths from ever entering commits, commit messages, or pushes.
+  - Agent-workflow-kit Git hooks ([`.githooks/pre-commit`](.githooks/pre-commit), [`.githooks/commit-msg`](.githooks/commit-msg), [`.githooks/pre-push`](.githooks/pre-push), configured by [`.agent-workflow.conf`](.agent-workflow.conf)), repo checks in [`.githooks/pre-commit.d/`](.githooks/pre-commit.d/), and automated repo hygiene tests ([`collector/tests/test_repo_hygiene.py`](collector/tests/test_repo_hygiene.py)) block tokens, PEM private keys, nested config/secret files, APK/keystore binaries, oversized files (`> 5 MB`), unresolved merge conflict markers, non-synthetic emails, and `/Users/<username>` or `/home/<username>` paths from ever entering commits, commit messages, or pushes.
 
 ---
 
@@ -37,7 +37,7 @@ git config core.hooksPath .githooks
 
 ### 2. Run the Full Verification Suite (`scripts/verify-all.sh`)
 
-Runs the pre-commit secret guard, all Python collector + repo-hygiene unit tests, the offline agent/workflow suite (`./scripts/test-workflow.sh`), Android Lint (`lintDebug`), Android JUnit unit tests (`testDebugUnitTest`), and builds `app/build/outputs/apk/debug/app-debug.apk`:
+Runs the pre-commit secret guard plus `agent-workflow-migrate check .` (skipped with a note when the kit is not on `PATH`), all Python collector + repo-hygiene unit tests, the offline agent/workflow suite (`./scripts/test-workflow.sh`), Android Lint (`lintDebug`), Android JUnit unit tests (`testDebugUnitTest`), and builds `app/build/outputs/apk/debug/app-debug.apk`:
 
 ```bash
 ./scripts/verify-all.sh
@@ -176,7 +176,7 @@ To verify the adaptive launcher icon in both modes on a local emulator, swipe up
 
 ### 5. GitHub Issue-First Workflow, Agent Attribution & 3-Gate `grok-4.7` Reviews (`scripts/gh-issue-workflow.sh` & `scripts/review-plan-and-code.sh`)
 
-All bugs and features follow a mandatory **GitHub Issue-First Workflow** where the issue is created first and all four stages (`[PLAN]`, `[IMPLEMENTATION]`, `[TESTING]`, `[REVIEW]`) are recorded as attributed comments on the issue:
+All bugs and features follow the mandatory **GitHub Issue-First Workflow** (agent-workflow-kit 1.9.0, configured by `.agent-workflow.conf`; reference: [`docs/agent-workflow.md`](docs/agent-workflow.md)) where the issue is created first and all five stages (`[PLAN]`, `[IMPLEMENTATION]`, `[TESTING]`, `[REVIEW]`, `[LESSONS]`) are recorded as attributed comments on the issue. Stage 0 triage uses the global `issue-triage` skill with [`scripts/gh-triage.py`](scripts/gh-triage.py):
 
 ```bash
 # 1. Create a GitHub Issue first (scrubbed for secret/PII hygiene)
@@ -200,11 +200,15 @@ All bugs and features follow a mandatory **GitHub Issue-First Workflow** where t
 ./scripts/review-plan-and-code.sh worktree /path/to/worktree --issue <issue-number>
 ./scripts/review-plan-and-code.sh cross-system --issue <issue-number>
 
-# 4. Verify all 4 attributed lifecycle comments exist and close the Issue
+# 4. Post the [LESSONS] stage (one encoded guard per lesson, or "No new lessons: <reason>")
+./scripts/gh-issue-workflow.sh comment <issue-number> lessons "<what the issue taught and where it is encoded>" \
+  --agent t3-code --model gemini-4-neon --effort high
+
+# 5. Verify all five attributed lifecycle comments exist and close the Issue
 ./scripts/gh-issue-workflow.sh close <issue-number>
 ```
 
-`--agent`/`--model`/`--effort` fall back to `AQM_AGENT`/`AQM_MODEL`/`AQM_EFFORT`; `--human` records the owner's own note. Commits use `Refs #<n>` and **never** a GitHub auto-closing keyword (`Closes`, `Fixes`, `Resolves`, …) — `.githooks/commit-msg` and `scripts/check-title.sh` both reject those, and the issue closes only after `verify`. Agents commit through `./scripts/agent-commit.sh`:
+`--agent`/`--model`/`--effort` fall back to `AWK_AGENT`/`AWK_MODEL`/`AWK_EFFORT` (the legacy `AQM_*` names are also accepted); `--human` records the owner's own note. Commits use `Refs #<n>` and **never** a GitHub auto-closing keyword (`Closes`, `Fixes`, `Resolves`, …) — `.githooks/commit-msg` and `scripts/check-title.sh` both reject those, and the issue closes only after `verify`. Agents commit through `./scripts/agent-commit.sh`:
 
 ```bash
 ./scripts/agent-commit.sh --author-name "T3 Code" --author-email "t3-code@bots.invalid" \

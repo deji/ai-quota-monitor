@@ -1,26 +1,122 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Enforce the GitHub Issue-First Workflow for ai-quota-monitor:
+# Enforce the GitHub Issue-First Workflow:
 # 1. Every bug or feature MUST be created as a GitHub Issue first.
-# 2. All 4 lifecycle stages MUST be posted as attributed comments on the issue:
+# 2. All 5 lifecycle stages MUST be posted as attributed comments on the issue:
 #    - ## [PLAN]
 #    - ## [IMPLEMENTATION]
 #    - ## [TESTING]
 #    - ## [REVIEW]
+#    - ## [LESSONS]
+#    The [LESSONS] comment records each lesson as a guardrail, as far left as it
+#    will go (script/test/lint/hook/ci, then skill, then docs/memory), or says
+#    "No new lessons: <reason>". `verify` refuses a close without it unless
+#    LESSONS_REQUIRED="false" opts the repository out.
 # 3. Every outgoing issue title/body/comment is scrubbed by .githooks/commit-msg
 #    before calling `gh` so secrets, tokens, or /Users/... paths can never be
 #    posted publicly. GitHub auto-closing keywords are rejected there too: an
-#    issue closes only through `close`, after `verify` sees all four stages.
+#    issue closes only through `close`, after `verify` sees every stage in
+#    order, with the [PLAN] posted before any `Refs #<n>` commit.
+# 4. `comment` is idempotent: it never posts the same composed body twice, so a
+#    retry after a GitHub 5xx that did post cannot double-post a stage.
 #
-# Attribution defaults come from AQM_AGENT, AQM_MODEL and AQM_EFFORT; `--human`
-# records a human contribution instead. Agent-opened issue titles are checked by
-# scripts/check-title.sh.
+# Attribution defaults come from AWK_AGENT/AWK_MODEL/AWK_EFFORT (AQM_* is also
+# accepted); `--human` records a human contribution instead. Agent-opened issue
+# titles are checked by scripts/check-title.sh.
+#
+# UI evidence is opt-in. `.agent-workflow.conf` enables it with
+# UI_EVIDENCE_ENABLED="true" plus a UI_PATH_REGEX; while it is disabled the plan
+# does not need a UI evidence line and before-shot refuses to run.
+#
+# `overlaps` lists the open pull requests and issues that touch the given paths,
+# so a change to a shared file is planned against what else is already in flight.
+#
+# A repository whose history was rewritten can set FORBID_COMMIT_HASHES="true":
+# `comment` then refuses a body that cites a commit hash which resolves locally,
+# because that hash will go stale.
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
 
+CONF_FILE="$REPO_ROOT/.agent-workflow.conf"
 CHECK_TITLE="$REPO_ROOT/scripts/check-title.sh"
+COMMENT_JSON_TMP=""
+
+# Read one KEY="VALUE" pair from .agent-workflow.conf. The file is data only
+# and is never sourced, so a value can never execute code.
+conf_get() {
+  local conf_key="$1"
+  local conf_default="${2:-}"
+  local conf_value
+  if [[ ! -f "$CONF_FILE" ]]; then
+    printf '%s' "$conf_default"
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*${conf_key}[[:space:]]*=" "$CONF_FILE"; then
+    printf '%s' "$conf_default"
+    return 0
+  fi
+  conf_value="$(sed -n "s/^[[:space:]]*${conf_key}[[:space:]]*=[[:space:]]*//p" "$CONF_FILE" | tail -n 1)"
+  case "$conf_value" in
+    \"*\")
+      conf_value="${conf_value#\"}"
+      conf_value="${conf_value%\"}"
+      ;;
+    \'*\')
+      conf_value="${conf_value#\'}"
+      conf_value="${conf_value%\'}"
+      ;;
+  esac
+  printf '%s' "$conf_value"
+}
+
+UI_EVIDENCE_ENABLED="${AWK_UI_EVIDENCE_ENABLED:-${AQM_UI_EVIDENCE_ENABLED:-}}"
+if [[ -z "$UI_EVIDENCE_ENABLED" ]]; then
+  UI_EVIDENCE_ENABLED="$(conf_get UI_EVIDENCE_ENABLED "false")"
+fi
+UI_PATH_REGEX="${AWK_UI_PATH_REGEX:-${AQM_UI_PATH_REGEX:-}}"
+if [[ -z "$UI_PATH_REGEX" ]]; then
+  UI_PATH_REGEX="$(conf_get UI_PATH_REGEX "")"
+fi
+
+# The [LESSONS] stage is required unless the repository opts out. Read as data:
+# the conf file is never sourced, and anything but an explicit "false" keeps the
+# gate on so a typo cannot silently disable it.
+LESSONS_REQUIRED="${AWK_LESSONS_REQUIRED:-${AQM_LESSONS_REQUIRED:-}}"
+if [[ -z "$LESSONS_REQUIRED" ]]; then
+  LESSONS_REQUIRED="$(conf_get LESSONS_REQUIRED "true")"
+fi
+if [[ "$LESSONS_REQUIRED" != "false" ]]; then
+  LESSONS_REQUIRED="true"
+fi
+
+# A repository whose history was rewritten may forbid citing commit hashes in
+# issue comments, where they would go stale. Read as data like the lessons gate:
+# only exactly "true" turns the check on, so a typo cannot enable it by accident.
+FORBID_COMMIT_HASHES="${AWK_FORBID_COMMIT_HASHES:-${AQM_FORBID_COMMIT_HASHES:-}}"
+if [[ -z "$FORBID_COMMIT_HASHES" ]]; then
+  FORBID_COMMIT_HASHES="$(conf_get FORBID_COMMIT_HASHES "false")"
+fi
+if [[ "$FORBID_COMMIT_HASHES" != "true" ]]; then
+  FORBID_COMMIT_HASHES="false"
+fi
+
+# Fail closed on an invalid ERE: grep exits 2 for a broken pattern, and treating
+# that as "no match" would silently disable UI evidence.
+if [[ -n "$UI_PATH_REGEX" ]]; then
+  ui_regex_status=0
+  printf '' | grep -Eq -e "$UI_PATH_REGEX" || ui_regex_status=$?
+  if [[ "$ui_regex_status" -ge 2 ]]; then
+    echo "ERROR: UI_PATH_REGEX is not a valid extended regular expression." >&2
+    exit 1
+  fi
+fi
+
+UI_EVIDENCE_ACTIVE=0
+if [[ "$UI_EVIDENCE_ENABLED" == "true" && -n "$UI_PATH_REGEX" ]]; then
+  UI_EVIDENCE_ACTIVE=1
+fi
 
 check_hygiene_text() {
   local text="$1"
@@ -28,30 +124,78 @@ check_hygiene_text() {
   local status=0
   tmp_file="$(mktemp)"
   printf '%s\n' "$text" > "$tmp_file"
-  AQM_SKIP_ISSUE_REF=1 AQM_SKIP_ATTRIBUTION=1 sh "$REPO_ROOT/.githooks/commit-msg" "$tmp_file" || status=$?
+  AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 AQM_SKIP_ISSUE_REF=1 AQM_SKIP_ATTRIBUTION=1 \
+    sh "$REPO_ROOT/.githooks/commit-msg" "$tmp_file" || status=$?
   rm -f "$tmp_file"
   return "$status"
 }
 
-EVIDENCE_ROOT="${AQM_UI_EVIDENCE_ROOT:-$REPO_ROOT}"
+# Refuse a comment body that cites a commit hash while the repository forbids it.
+# Only a token that resolves to a commit object counts, so a 64-char sha256 or a
+# hex word such as deadbee still passes. The body is passed as an argument, never
+# spliced into the program text.
+check_commit_hashes() {
+  local text="$1"
+  local found
+  found="$(python3 - "$REPO_ROOT" "$text" <<'PY'
+import re
+import subprocess
+import sys
+
+repo_root = sys.argv[1]
+text = sys.argv[2]
+tokens = sorted({
+    token.lower()
+    for token in re.findall(r"(?<![0-9A-Za-z])[0-9a-fA-F]{7,40}(?![0-9A-Za-z])", text)
+})
+found = []
+for token in tokens:
+    result = subprocess.run(
+        ["git", "-C", repo_root, "cat-file", "-e", token + "^{commit}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        found.append(token)
+print(" ".join(found))
+PY
+)"
+  if [[ -n "$found" ]]; then
+    echo "ERROR: This repository forbids commit hashes in issue comments (FORBID_COMMIT_HASHES=\"true\"). Found: $found. Describe the change in prose instead." >&2
+    exit 1
+  fi
+}
+
+EVIDENCE_ROOT="${AWK_UI_EVIDENCE_ROOT:-${AQM_UI_EVIDENCE_ROOT:-$REPO_ROOT}}"
+EVIDENCE_ROOT="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$EVIDENCE_ROOT")"
+PLAN_OVERRIDE="${AWK_UI_EVIDENCE_PLAN:-${AQM_UI_EVIDENCE_PLAN:-}}"
 
 # Visual UI paths. A commit that touches one of these is a UI change.
 is_ui_path() {
-  case "$1" in
-    app/src/main/res/*|app/src/main/java/com/aiquotamonitor/ui/*|app/src/main/java/com/aiquotamonitor/widget/*)
-      return 0
-      ;;
-  esac
-  return 1
+  [[ -n "$UI_PATH_REGEX" ]] || return 1
+  printf '%s\n' "$1" | grep -Eq -e "$UI_PATH_REGEX"
 }
 
 ui_changes_since_clean() {
-  local path base
+  local path base default_branch candidate ref
   {
     git -C "$EVIDENCE_ROOT" diff --name-only
     git -C "$EVIDENCE_ROOT" diff --cached --name-only
     git -C "$EVIDENCE_ROOT" ls-files --others --exclude-standard
-    base="$(git -C "$EVIDENCE_ROOT" merge-base HEAD main 2>/dev/null || git -C "$EVIDENCE_ROOT" merge-base HEAD master 2>/dev/null || true)"
+    default_branch="$(git -C "$EVIDENCE_ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+    default_branch="${default_branch#origin/}"
+    base=""
+    for candidate in "$default_branch" main master trunk develop; do
+      [[ -n "$candidate" ]] || continue
+      for ref in "$candidate" "origin/$candidate"; do
+        if git -C "$EVIDENCE_ROOT" rev-parse --verify --quiet "$ref^{commit}" >/dev/null 2>&1; then
+          base="$(git -C "$EVIDENCE_ROOT" merge-base HEAD "$ref" 2>/dev/null || true)"
+          if [[ -n "$base" ]]; then
+            break 2
+          fi
+        fi
+      done
+    done
     if [[ -n "$base" ]]; then
       git -C "$EVIDENCE_ROOT" diff --name-only "$base" HEAD
     fi
@@ -79,28 +223,93 @@ plan_evidence_mode() {
 }
 
 latest_plan_text() {
-  if [[ -n "${AQM_UI_EVIDENCE_PLAN:-}" ]]; then
-    printf '%s\n' "$AQM_UI_EVIDENCE_PLAN"
+  if [[ -n "$PLAN_OVERRIDE" ]]; then
+    printf '%s\n' "$PLAN_OVERRIDE"
     return 0
   fi
   gh issue view "$1" --json comments --jq '[.comments[].body | select(startswith("## [PLAN]"))] | last // ""'
+}
+
+# Load the issue's existing comments into COMMENT_JSON_TMP so `comment` never
+# posts the same stage twice. Returns non-zero when the list cannot be read; the
+# caller then posts as before rather than blocking on a GitHub hiccup.
+load_comment_json() {
+  if [[ -z "$COMMENT_JSON_TMP" ]]; then
+    COMMENT_JSON_TMP="$(mktemp)"
+  fi
+  gh issue view "$1" --json comments > "$COMMENT_JSON_TMP" 2>/dev/null
+}
+
+# Print the URL of an already-posted comment whose body equals "$1" once
+# trailing whitespace is trimmed. Exits 0 when one matches, 1 when none does,
+# and 2 when the comment list cannot be parsed.
+posted_comment_url() {
+  python3 - "$COMMENT_JSON_TMP" "$1" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as handle:
+        raw = handle.read()
+except OSError:
+    sys.exit(2)
+def normalise(text):
+    # GitHub can return CRLF bodies; the script composes LF ones.
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+
+
+wanted = normalise(sys.argv[2])
+try:
+    data = json.loads(raw)
+except ValueError:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+for comment in data.get("comments") or []:
+    if not isinstance(comment, dict):
+        continue
+    if normalise(comment.get("body") or "") == wanted:
+        print(comment.get("url") or "")
+        sys.exit(0)
+sys.exit(1)
+PY
 }
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
   ./scripts/gh-issue-workflow.sh create "<title>" "<body>" [label1,label2]
-  ./scripts/gh-issue-workflow.sh comment <issue-number> <plan|implementation|testing|review> \
+  ./scripts/gh-issue-workflow.sh comment <issue-number> <plan|implementation|testing|review|lessons> \
       "<body-or-@filepath>" [--attach <image[#alt]>]... \
       [--agent <slug> --model <model>] [--effort <low|medium|high|xhigh|default>] [--human]
   ./scripts/gh-issue-workflow.sh before-shot <issue-number> --attach <image#Before: description>
   ./scripts/gh-issue-workflow.sh verify <issue-number>
   ./scripts/gh-issue-workflow.sh close <issue-number>
+  ./scripts/gh-issue-workflow.sh overlaps [--exclude <issue-number>] <path>...
+
+`overlaps` lists the open pull requests and issues that touch any of the given
+paths (a file path or a directory prefix), so a change to a shared file is
+planned against what else is in flight. It exits 2 when it printed hits, 0 when
+nothing touches them, and 1 when a gh call fails.
 
 Every stage comment is attributed. Pass --agent/--model/--effort (or set
-AQM_AGENT/AQM_MODEL/AQM_EFFORT), or --human for a human note.
+AWK_AGENT/AWK_MODEL/AWK_EFFORT), or --human for a human note.
 
-Every plan comment must contain exactly one of these lines:
+The fifth stage, [LESSONS], records what the issue taught and where that lesson
+is now encoded. Lead with the lesson, then the guard that proves it:
+  - Strict Mode calls updaters twice. Encoded: lint — viewer/eslint.config.js no-restricted-syntax
+Kinds are script, test, lint, hook, ci, skill, docs, memory, or issue #<number>,
+and several may be comma-separated. Push each lesson as far left as it will go:
+script/test/lint/hook/ci first, then skill, then docs/memory. A lesson encoded
+only in docs or memory must add "why not further left: <reason>". Work that
+taught nothing says so with a reason:
+  No new lessons: the fix was a one-line typo with no new failure mode.
+A stage comment is never posted twice: an identical body already on the issue
+makes `comment` print "Already posted: <url>" and exit 0.
+
+UI screenshots are optional unless this repository enables them. When
+UI_EVIDENCE_ENABLED="true" and UI_PATH_REGEX are set in .agent-workflow.conf,
+every plan comment must contain exactly one of these lines:
   UI evidence: before-and-after
   UI evidence: none
 When the plan says before-and-after, capture the before shot before editing UI
@@ -110,13 +319,17 @@ The testing comment then attaches that same before shot and the after shot:
   --attach "$TMPDIR/before.png#Before: previous screen"
   --attach "$TMPDIR/after.png#After: screen after the change"
 Save captures outside the repo. The local path is not posted. A plan of
-"UI evidence: none" does not require screenshots. Collector-only testing
+"UI evidence: none" does not require screenshots, and a testing comment for work
 that never opened the UI must include this exact sentence instead:
   No emulator UI was exercised.
 
 Use 'Refs #<number>' in commits and comments. GitHub auto-closing keywords
 (Closes, Fixes, Resolves, ...) are rejected; the issue is closed only by
 `./scripts/gh-issue-workflow.sh close <number>` after verify passes.
+
+When .agent-workflow.conf sets FORBID_COMMIT_HASHES="true", `comment` refuses a
+body that cites a commit hash which resolves locally: a rewritten history makes
+that hash go stale, so describe the change in prose instead.
 EOF
   exit 1
 }
@@ -151,6 +364,167 @@ case "$CMD" in
     fi
     ;;
 
+  overlaps)
+    OVERLAP_EXCLUDE=""
+    OVERLAP_PATHS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --exclude)
+          if [[ -z "${2:-}" ]]; then
+            echo "ERROR: --exclude requires an issue number." >&2
+            exit 1
+          fi
+          OVERLAP_EXCLUDE="$2"
+          shift 2
+          ;;
+        --exclude=*)
+          OVERLAP_EXCLUDE="${1#*=}"
+          if [[ -z "$OVERLAP_EXCLUDE" ]]; then
+            echo "ERROR: --exclude requires an issue number." >&2
+            exit 1
+          fi
+          shift
+          ;;
+        -*)
+          echo "ERROR: Unexpected argument '$1'. Use --exclude <issue-number> or a path." >&2
+          exit 1
+          ;;
+        *)
+          OVERLAP_PATHS+=("$1")
+          shift
+          ;;
+      esac
+    done
+    if [[ ${#OVERLAP_PATHS[@]} -eq 0 ]]; then
+      usage
+    fi
+    if [[ -n "$OVERLAP_EXCLUDE" ]] && ! [[ "$OVERLAP_EXCLUDE" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: Invalid issue number '$OVERLAP_EXCLUDE' (expected digits only)." >&2
+      exit 1
+    fi
+    OVERLAP_NORMALISED=()
+    for overlap_path in "${OVERLAP_PATHS[@]}"; do
+      while [[ "$overlap_path" == ./* ]]; do
+        overlap_path="${overlap_path#./}"
+      done
+      while [[ "$overlap_path" == */ ]]; do
+        overlap_path="${overlap_path%/}"
+      done
+      if [[ -z "$overlap_path" || "$overlap_path" == "." ]]; then
+        echo "ERROR: Invalid empty path. Pass a file path or a directory prefix." >&2
+        exit 1
+      fi
+      OVERLAP_NORMALISED+=("$overlap_path")
+    done
+    OVERLAP_TMP="$(mktemp -d)"
+    cleanup_overlaps() {
+      rm -rf "$OVERLAP_TMP"
+    }
+    trap cleanup_overlaps EXIT
+    # A failed gh call is never reported as "no overlaps": that would let a
+    # shared file be edited in parallel with work that is already in flight.
+    if ! gh pr list --state open --limit 200 --json number,title,url,headRefName,files \
+      > "$OVERLAP_TMP/prs.json"; then
+      echo "ERROR: Cannot list open pull requests." >&2
+      exit 1
+    fi
+    overlap_index=0
+    OVERLAP_ISSUE_FILES=()
+    for overlap_path in "${OVERLAP_NORMALISED[@]}"; do
+      overlap_index=$((overlap_index + 1))
+      if ! gh issue list --state open --limit 50 \
+        --search "\"${overlap_path}\" in:title,body,comments" --json number,title,url \
+        > "$OVERLAP_TMP/issues-${overlap_index}.json"; then
+        echo "ERROR: Cannot list open issues for '$overlap_path'." >&2
+        exit 1
+      fi
+      OVERLAP_ISSUE_FILES+=("$overlap_path" "$OVERLAP_TMP/issues-${overlap_index}.json")
+    done
+    overlap_status=0
+    python3 - "$OVERLAP_TMP/prs.json" "$OVERLAP_EXCLUDE" "${OVERLAP_ISSUE_FILES[@]}" \
+      > "$OVERLAP_TMP/hits.txt" <<'PY' || overlap_status=$?
+import json
+import sys
+
+
+def load(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
+
+
+prs_path = sys.argv[1]
+exclude = sys.argv[2].strip()
+rest = sys.argv[3:]
+paths = rest[0::2]
+issue_files = rest[1::2]
+
+prs = load(prs_path)
+if prs is None:
+    print("ERROR: gh returned output that is not a JSON list of pull requests", file=sys.stderr)
+    sys.exit(1)
+
+hits = []
+for pr in prs:
+    if not isinstance(pr, dict):
+        continue
+    matched = []
+    for item in pr.get("files") or []:
+        file_path = item.get("path") if isinstance(item, dict) else None
+        if not file_path:
+            continue
+        # A sibling such as t3-cheap-workers-extra/x must not match the prefix
+        # t3-cheap-workers: only an exact path or a real child directory does.
+        if any(file_path == want or file_path.startswith(want + "/") for want in paths):
+            if file_path not in matched:
+                matched.append(file_path)
+    if matched:
+        hits.append(
+            "PR #%s %s [%s] touches %s %s"
+            % (pr.get("number"), pr.get("title") or "", pr.get("headRefName") or "",
+               ", ".join(matched), pr.get("url") or "")
+        )
+
+seen = set()
+for path, issue_file in zip(paths, issue_files):
+    issues = load(issue_file)
+    if issues is None:
+        print("ERROR: gh returned output that is not a JSON list of issues", file=sys.stderr)
+        sys.exit(1)
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        number = str(issue.get("number"))
+        if exclude and number == exclude:
+            continue
+        if number in seen:
+            continue
+        seen.add(number)
+        hits.append(
+            "Issue #%s %s mentions %s %s"
+            % (number, issue.get("title") or "", path, issue.get("url") or "")
+        )
+
+for line in hits:
+    print(line)
+sys.exit(2 if hits else 0)
+PY
+    if [[ "$overlap_status" -eq 0 ]]; then
+      overlap_joined="$(python3 -c 'import sys; print(", ".join(sys.argv[1:]))' "${OVERLAP_NORMALISED[@]}")"
+      echo "No open PRs or issues touch: $overlap_joined"
+      exit 0
+    fi
+    if [[ "$overlap_status" -eq 2 ]]; then
+      cat "$OVERLAP_TMP/hits.txt"
+      exit 2
+    fi
+    echo "ERROR: Cannot read open pull requests or issues from gh." >&2
+    exit 1
+    ;;
+
   comment)
     ISSUE_NUM="${1:-}"
     STAGE_RAW="${2:-}"
@@ -167,10 +541,10 @@ case "$CMD" in
     fi
     STAGE_UPPER="$(printf '%s' "$STAGE_RAW" | tr '[:lower:]' '[:upper:]')"
     case "$STAGE_UPPER" in
-      PLAN|IMPLEMENTATION|TESTING|REVIEW)
+      PLAN|IMPLEMENTATION|TESTING|REVIEW|LESSONS)
         ;;
       *)
-        echo "ERROR: Invalid stage '$STAGE_RAW'. Expected one of: plan, implementation, testing, review." >&2
+        echo "ERROR: Invalid stage '$STAGE_RAW'. Expected one of: plan, implementation, testing, review, lessons." >&2
         exit 1
         ;;
     esac
@@ -188,6 +562,9 @@ case "$CMD" in
     cleanup_evidence() {
       if [[ -n "$EVIDENCE_DIR" && -d "$EVIDENCE_DIR" ]]; then
         rm -rf "$EVIDENCE_DIR"
+      fi
+      if [[ -n "$COMMENT_JSON_TMP" && -f "$COMMENT_JSON_TMP" ]]; then
+        rm -f "$COMMENT_JSON_TMP"
       fi
     }
     trap cleanup_evidence EXIT
@@ -257,7 +634,7 @@ case "$CMD" in
           fi
           resolved="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$src_path")"
           case "$resolved" in
-            "$REPO_ROOT"/*)
+            "$REPO_ROOT"/*|"$EVIDENCE_ROOT"/*)
               echo "ERROR: Screenshots must be saved outside the repository so they are not committed. Write them under the system temp directory and pass that path to --attach." >&2
               exit 1
               ;;
@@ -320,8 +697,16 @@ case "$CMD" in
     fi
     if [[ "$STAGE_UPPER" == "PLAN" ]]; then
       if ! plan_evidence_mode "$BODY" >/dev/null; then
-        echo "ERROR: A plan comment must contain exactly one line, either 'UI evidence: before-and-after' or 'UI evidence: none'." >&2
-        exit 1
+        if [[ "$UI_EVIDENCE_ACTIVE" -eq 1 ]]; then
+          echo "ERROR: A plan comment must contain exactly one line, either 'UI evidence: before-and-after' or 'UI evidence: none'." >&2
+          exit 1
+        fi
+        before_n="$(printf '%s\n' "$BODY" | grep -cx 'UI evidence: before-and-after' || true)"
+        none_n="$(printf '%s\n' "$BODY" | grep -cx 'UI evidence: none' || true)"
+        if [[ "$before_n" -gt 0 && "$none_n" -gt 0 ]]; then
+          echo "ERROR: A plan comment cannot declare both 'UI evidence: before-and-after' and 'UI evidence: none'." >&2
+          exit 1
+        fi
       fi
     fi
     if [[ "$HUMAN" -eq 1 ]]; then
@@ -331,9 +716,9 @@ case "$CMD" in
       fi
       CONTRIBUTOR='_Contributor: human_'
     else
-      if [[ -z "$AGENT" ]]; then AGENT="${AQM_AGENT:-}"; fi
-      if [[ -z "$MODEL" ]]; then MODEL="${AQM_MODEL:-}"; fi
-      if [[ -z "$EFFORT" ]]; then EFFORT="${AQM_EFFORT:-}"; fi
+      if [[ -z "$AGENT" ]]; then AGENT="${AWK_AGENT:-${AQM_AGENT:-}}"; fi
+      if [[ -z "$MODEL" ]]; then MODEL="${AWK_MODEL:-${AQM_MODEL:-}}"; fi
+      if [[ -z "$EFFORT" ]]; then EFFORT="${AWK_EFFORT:-${AQM_EFFORT:-}}"; fi
       if [[ -z "$AGENT" ]]; then
         echo "ERROR: Agent attribution required: pass --agent <slug> --model <model> (or --human for a human comment)." >&2
         exit 1
@@ -365,15 +750,35 @@ case "$CMD" in
       fi
     fi
     if [[ "$STAGE_UPPER" == "TESTING" ]]; then
-      receipt="$EVIDENCE_ROOT/.aqm-ui-evidence/$ISSUE_NUM/receipt"
-      plan_text="$(latest_plan_text "$ISSUE_NUM" 2>/dev/null || true)"
+      receipt="$EVIDENCE_ROOT/.agent-ui-evidence/$ISSUE_NUM/receipt"
+      receipt_mode=""
+      if [[ -f "$receipt" ]]; then
+        receipt_mode="$(grep '^mode=' "$receipt" | head -n 1 | cut -d= -f2- || true)"
+      fi
+      # A failed `gh issue view` must not silently disable the UI gate. When UI
+      # evidence is enabled, only a local receipt that recorded mode=none lets
+      # the testing comment proceed without reading the plan.
+      plan_text=""
+      plan_status=0
+      plan_text="$(latest_plan_text "$ISSUE_NUM" 2>/dev/null)" || plan_status=$?
+      if [[ "$plan_status" -ne 0 ]]; then
+        if [[ "$UI_EVIDENCE_ENABLED" == "true" && "$receipt_mode" != "none" ]]; then
+          echo "ERROR: Cannot read the issue plan from GitHub to verify UI evidence requirements." >&2
+          exit 1
+        fi
+        plan_text=""
+      fi
       evidence_mode="$(plan_evidence_mode "$plan_text" || true)"
-      if [[ -z "$evidence_mode" && -f "$receipt" ]]; then
-        evidence_mode="$(grep '^mode=' "$receipt" | head -n 1 | cut -d= -f2- || true)"
+      if [[ -z "$evidence_mode" && -n "$receipt_mode" ]]; then
+        evidence_mode="$receipt_mode"
+      fi
+      if [[ "$UI_EVIDENCE_ENABLED" == "true" && -z "$evidence_mode" ]]; then
+        echo "ERROR: Cannot verify UI evidence requirements: the plan has no valid 'UI evidence:' line and no before-shot receipt exists." >&2
+        exit 1
       fi
       if [[ "$evidence_mode" == "before-and-after" ]]; then
         if printf '%s\n' "$BODY" | grep -Fq 'No emulator UI was exercised.'; then
-          echo "ERROR: The plan requires 'UI evidence: before-and-after'; collector-only opt-out is not permitted." >&2
+          echo "ERROR: The plan requires 'UI evidence: before-and-after'; the no-UI opt-out is not permitted." >&2
           exit 1
         fi
         if [[ ${#BEFORE_FLAGS[@]} -lt 2 || ${#AFTER_FLAGS[@]} -lt 2 ]]; then
@@ -390,13 +795,15 @@ case "$CMD" in
           echo "ERROR: The Before screenshot does not match the one registered before the UI change." >&2
           exit 1
         fi
-      elif printf '%s\n' "$BODY" | grep -Eiq 'emulator|screencap|screenshot|pixel_8|home screen|home-screen|launcher'; then
-        if ! printf '%s\n' "$BODY" | grep -Fq 'No emulator UI was exercised.'; then
-          if [[ "$evidence_mode" == "none" ]]; then
-            :
-          else
-            echo "ERROR: Emulator evidence is not registered. The plan must say 'UI evidence: before-and-after' or 'UI evidence: none', and a before-and-after change must run before-shot before any UI edit." >&2
-            exit 1
+      elif [[ "$UI_EVIDENCE_ACTIVE" -eq 1 ]]; then
+        if printf '%s\n' "$BODY" | grep -Eiq 'emulator|screencap|screenshot|pixel_8|home screen|home-screen|launcher'; then
+          if ! printf '%s\n' "$BODY" | grep -Fq 'No emulator UI was exercised.'; then
+            if [[ "$evidence_mode" == "none" ]]; then
+              :
+            else
+              echo "ERROR: Emulator evidence is not registered. The plan must say 'UI evidence: before-and-after' or 'UI evidence: none', and a before-and-after change must run before-shot before any UI edit." >&2
+              exit 1
+            fi
           fi
         fi
       fi
@@ -416,11 +823,41 @@ case "$CMD" in
       }')"
     FULL_COMMENT="## [${STAGE_UPPER}]"$'\n\n'"${CONTRIBUTOR}"$'\n\n'"${BODY_CLEAN}"
     check_hygiene_text "$FULL_COMMENT"
+    if [[ "$FORBID_COMMIT_HASHES" == "true" ]]; then
+      check_commit_hashes "$FULL_COMMENT"
+    fi
+    # A GitHub 502 can still have posted the comment: a blind retry
+    # double-posted a stage on avatar-3d #15. Look for the exact composed body
+    # first, and treat an identical body that appears after a failed post as
+    # success instead of posting it twice.
+    # Attachments are appended to the stored body, so an exact match is not
+    # possible with them, and a match on the bare body would skip the upload:
+    # only comments without attachments are deduplicated.
+    if [[ ${#ATTACH_FLAGS[@]} -eq 0 ]] && load_comment_json "$ISSUE_NUM"; then
+      existing_status=0
+      existing_url="$(posted_comment_url "$FULL_COMMENT")" || existing_status=$?
+      if [[ "$existing_status" -eq 0 ]]; then
+        echo "Already posted: ${existing_url:-issue #$ISSUE_NUM}"
+        exit 0
+      fi
+    fi
+    post_status=0
     # Bash 3.2 with `set -u` rejects an empty "${array[@]}".
     if [[ ${#ATTACH_FLAGS[@]} -eq 0 ]]; then
-      gh issue comment "$ISSUE_NUM" --body "$FULL_COMMENT"
+      gh issue comment "$ISSUE_NUM" --body "$FULL_COMMENT" || post_status=$?
     else
-      gh issue comment "$ISSUE_NUM" --body "$FULL_COMMENT" "${ATTACH_FLAGS[@]}"
+      gh issue comment "$ISSUE_NUM" --body "$FULL_COMMENT" "${ATTACH_FLAGS[@]}" || post_status=$?
+    fi
+    if [[ "$post_status" -ne 0 ]]; then
+      if [[ ${#ATTACH_FLAGS[@]} -eq 0 ]] && load_comment_json "$ISSUE_NUM"; then
+        existing_status=0
+        existing_url="$(posted_comment_url "$FULL_COMMENT")" || existing_status=$?
+        if [[ "$existing_status" -eq 0 ]]; then
+          echo "Posted despite gh error: ${existing_url:-issue #$ISSUE_NUM}"
+          exit 0
+        fi
+      fi
+      exit "$post_status"
     fi
     ;;
 
@@ -434,6 +871,12 @@ case "$CMD" in
       exit 1
     fi
     shift
+    if [[ "$UI_EVIDENCE_ACTIVE" -ne 1 ]]; then
+      echo "ERROR: UI evidence capture is disabled for this repository." >&2
+      echo "Set UI_EVIDENCE_ENABLED=\"true\" and UI_PATH_REGEX in .agent-workflow.conf, or re-run:" >&2
+      echo "  agent-workflow-migrate migrate --ui-regex '<extended-regex-of-UI-paths>'" >&2
+      exit 1
+    fi
     src_path=""
     alt_text=""
     while [[ $# -gt 0 ]]; do
@@ -456,7 +899,7 @@ case "$CMD" in
       exit 1
     fi
     head_sha="$(git -C "$EVIDENCE_ROOT" rev-parse HEAD)"
-    receipt_dir="$EVIDENCE_ROOT/.aqm-ui-evidence/$ISSUE_NUM"
+    receipt_dir="$EVIDENCE_ROOT/.agent-ui-evidence/$ISSUE_NUM"
     mkdir -p "$receipt_dir"
     if [[ "$mode" == "none" ]]; then
       printf 'issue=%s\nmode=none\nhead=%s\n' "$ISSUE_NUM" "$head_sha" > "$receipt_dir/receipt"
@@ -506,7 +949,7 @@ case "$CMD" in
     esac
     sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$resolved")"
     cp "$resolved" "$receipt_dir/before.$ext"
-    printf 'issue=%s\nmode=before-and-after\nhead=%s\nsha256=%s\nalt=%s\nimage=.aqm-ui-evidence/%s/before.%s\n' \
+    printf 'issue=%s\nmode=before-and-after\nhead=%s\nsha256=%s\nalt=%s\nimage=.agent-ui-evidence/%s/before.%s\n' \
       "$ISSUE_NUM" "$head_sha" "$sha" "$alt_text" "$ISSUE_NUM" "$ext" > "$receipt_dir/receipt"
     echo "Registered the before screenshot for issue #$ISSUE_NUM at commit $head_sha."
     ;;
@@ -529,7 +972,27 @@ case "$CMD" in
       echo "ERROR: Cannot read GitHub Issue #$ISSUE_NUM." >&2
       exit 1
     fi
-    python3 - "$ISSUE_NUM" "$ISSUE_JSON_TMP" <<'PY'
+    # Author time (kept across rebases) of the earliest commit with a
+    # `Refs #<n>` trailer line, on any local or remote-tracking branch (not
+    # tags or stashes). Prose that merely mentions "Refs #<n>" mid-line
+    # doesn't count. Prune abandoned branches that carried early commits.
+    if ! git -C "$EVIDENCE_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+      echo "ERROR: $EVIDENCE_ROOT is not a git repository; cannot check that the plan came first." >&2
+      exit 1
+    fi
+    refs_pattern='^[[:space:]]*Refs #'"${ISSUE_NUM}"'([^0-9]|$)'
+    log_scope=(--branches --remotes)
+    # A detached HEAD (CI checkout, unpushed worktree) counts too.
+    if git -C "$EVIDENCE_ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+      log_scope+=(HEAD)
+    fi
+    if ! refs_log="$(git -C "$EVIDENCE_ROOT" log "${log_scope[@]}" -E --grep="$refs_pattern" --format='%at %h')"; then
+      echo "ERROR: git log failed in $EVIDENCE_ROOT; cannot check that the plan came first." >&2
+      exit 1
+    fi
+    FIRST_REFS_COMMIT="$(printf '%s\n' "$refs_log" | sed '/^$/d' | sort -n | head -n 1)"
+    python3 - "$ISSUE_NUM" "$ISSUE_JSON_TMP" "$FIRST_REFS_COMMIT" "$LESSONS_REQUIRED" <<'PY'
+import datetime
 import json
 import re
 import sys
@@ -537,6 +1000,9 @@ import sys
 issue_num = sys.argv[1]
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     raw = fh.read()
+first_commit = sys.argv[3].split() if len(sys.argv) > 3 and sys.argv[3].strip() else None
+# Local commit clocks and GitHub's can differ slightly (commit check only).
+CLOCK_SKEW_S = 120
 
 try:
     data = json.loads(raw)
@@ -545,12 +1011,93 @@ except ValueError:
     sys.exit(1)
 
 STAGES = ("PLAN", "IMPLEMENTATION", "TESTING", "REVIEW")
-HEADER_RE = re.compile(r"^## \[(PLAN|IMPLEMENTATION|TESTING|REVIEW)\][ \t]*$")
+LESSONS_REQUIRED = len(sys.argv) > 4 and sys.argv[4].strip().lower() == "true"
+if LESSONS_REQUIRED:
+    STAGES = STAGES + ("LESSONS",)
+HEADER_RE = re.compile(r"^## \[(" + "|".join(STAGES) + r")\][ \t]*$")
 CONTRIBUTOR_RE = re.compile(r"(?m)^_Contributor:[ \t]+.+_[ \t]*$")
+
+# A [LESSONS] body is valid when it either states why there is nothing to
+# record, or encodes at least one lesson at a concrete location.
+NO_NEW_RE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?No new lessons:[ \t]*\S", re.IGNORECASE)
+NO_NEW_BARE_RE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?No new lessons:", re.IGNORECASE)
+LIST_ITEM_RE = re.compile(r"^[ \t]*[-*][ \t]+")
+ENCODED_RE = re.compile(r"\bEncoded:[ \t]*", re.IGNORECASE)
+# Markdown emphasis and code spans around "Encoded:" or the kinds are cosmetic.
+MARKDOWN_RE = re.compile(r"[*_`]+")
+WHY_RE = re.compile(r"why not further left:[ \t]*\S", re.IGNORECASE)
+KIND_RE = re.compile(r"^[ \t]*(?:script|test|lint|hook|ci|skill|docs|memory)[ \t]*$", re.IGNORECASE)
+ISSUE_KIND_RE = re.compile(r"^[ \t]*issue[ \t]*#[0-9]+[ \t]*$", re.IGNORECASE)
+KIND_SEPARATOR_RE = re.compile(r"\s*,\s*|\s+and\s+", re.IGNORECASE)
+# The kinds end at the first dash or colon; everything after it is where the
+# guard lives.
+LOCATION_RE = re.compile(r"\s*(?:\u2014|\u2013|\s-\s|:)\s*")
+LESSON_EXAMPLE = (
+    "- Strict Mode calls updaters twice. Encoded: lint \u2014 "
+    "viewer/eslint.config.js no-restricted-syntax"
+)
+LESSON_HELP = (
+    "Record one lesson per list item: the lesson, then where it is now encoded.\n"
+    "  %s\n"
+    "Push every lesson as far left as it will go: script/test/lint/hook/ci first,\n"
+    "then skill, then docs/memory. A lesson encoded only in docs or memory must\n"
+    "add 'why not further left: <reason>'. Work that taught nothing says so with a\n"
+    "reason, e.g. 'No new lessons: the fix was a one-line typo with no new failure mode.'"
+    % LESSON_EXAMPLE
+)
+
+
+def classify_lesson(line):
+    """Return ("lesson", kinds, location), ("invalid", [], []) or (None, [], [])."""
+    if not LIST_ITEM_RE.match(line):
+        return None, [], []
+    # Strip the list marker, then cosmetic markdown, and use the LAST
+    # "Encoded:" so a lesson that mentions the word in its prose still parses.
+    plain = MARKDOWN_RE.sub("", LIST_ITEM_RE.sub("", line, count=1))
+    matches = list(ENCODED_RE.finditer(plain))
+    if not matches:
+        return None, [], []
+    rest = plain[matches[-1].end():].strip()
+    location = ""
+    separator = LOCATION_RE.search(rest)
+    if separator:
+        kinds_text = rest[:separator.start()].strip()
+        location = rest[separator.end():].strip()
+    else:
+        kinds_text = rest
+    kinds = [kind for kind in KIND_SEPARATOR_RE.split(kinds_text) if kind.strip()]
+    # "issue #12" already says where the follow-up lives.
+    if kinds and not location and all(ISSUE_KIND_RE.match(kind) for kind in kinds):
+        location = ", ".join(kind.strip() for kind in kinds)
+    if not kinds or not location:
+        return "invalid", [], []
+    for kind in kinds:
+        if KIND_RE.match(kind) or ISSUE_KIND_RE.match(kind):
+            continue
+        return "invalid", [], []
+    return "lesson", [kind.strip().lower() for kind in kinds], location
+
+
+def parse_time(value):
+    """GitHub createdAt -> epoch seconds; naive times are taken as UTC."""
+    if not value:
+        return None
+    text = value.strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.timestamp()
+
 
 comments = data.get("comments") or []
 found = set()
 unattributed = set()
+first_seen = {}
 for comment in comments:
     body = (comment.get("body") or "").lstrip("\r\n")
     if not body:
@@ -562,6 +1109,9 @@ for comment in comments:
     stage = match.group(1)
     if CONTRIBUTOR_RE.search(body):
         found.add(stage)
+        when = parse_time(comment.get("createdAt"))
+        if when is not None and (stage not in first_seen or when < first_seen[stage]):
+            first_seen[stage] = when
     else:
         unattributed.add(stage)
 
@@ -583,11 +1133,143 @@ if missing:
         "Post each stage as its own comment with ./scripts/gh-issue-workflow.sh comment.",
         file=sys.stderr,
     )
+    if "## [LESSONS]" in missing:
+        print(
+            "Record this issue's lessons with './scripts/gh-issue-workflow.sh comment %s lessons \"<body>\"'"
+            % issue_num,
+            file=sys.stderr,
+        )
     sys.exit(1)
 
+# Order: each stage's first comment must not come before the previous
+# stage's first comment, and the plan must exist before any commit that
+# refers to the issue (issue-first means plan-first).
+order_errors = []
+# Stage times all come from GitHub's clock, so no skew allowance here. Each
+# stage is compared with the latest earlier stage that has a time, which keeps
+# the check transitive when a timestamp is missing.
+latest = None
+for stage in STAGES:
+    if stage not in first_seen:
+        continue
+    if latest is not None and first_seen[stage] < first_seen[latest]:
+        order_errors.append("## [%s] was posted before ## [%s]" % (stage, latest))
+    if latest is None or first_seen[stage] >= first_seen[latest]:
+        latest = stage
+if first_commit and "PLAN" in first_seen:
+    commit_time = int(first_commit[0])
+    if commit_time + CLOCK_SKEW_S < first_seen["PLAN"]:
+        order_errors.append(
+            "commit %s refers to #%s but was authored %s, before the ## [PLAN] comment (%s)"
+            % (
+                first_commit[1] if len(first_commit) > 1 else "?",
+                issue_num,
+                datetime.datetime.fromtimestamp(commit_time, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                datetime.datetime.fromtimestamp(first_seen["PLAN"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            )
+        )
+if order_errors:
+    print(
+        "ERROR: GitHub Issue #%s lifecycle is out of order: %s"
+        % (data.get("number"), "; ".join(order_errors)),
+        file=sys.stderr,
+    )
+    print(
+        "Post the [PLAN] before implementing, and each stage after the one before it.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+# Lessons must be encoded as guardrails before the issue can close.
+if LESSONS_REQUIRED:
+    latest_body = ""
+    latest_time = None
+    for comment in comments:
+        body = (comment.get("body") or "").lstrip("\r\n")
+        if not body:
+            continue
+        match = HEADER_RE.match(body.splitlines()[0])
+        if not match or match.group(1) != "LESSONS":
+            continue
+        # Only an attributed comment is the stage; a stray pasted heading is not.
+        if not CONTRIBUTOR_RE.search(body):
+            continue
+        when = parse_time(comment.get("createdAt"))
+        if latest_time is None or when is None or when >= latest_time:
+            latest_body = body
+            if when is not None:
+                latest_time = when
+
+    lessons = []
+    invalid_lines = []
+    no_new_reason = False
+    no_new_bare = False
+    for line in latest_body.splitlines():
+        if NO_NEW_RE.match(line):
+            no_new_reason = True
+            no_new_bare = True
+            continue
+        if NO_NEW_BARE_RE.match(line):
+            no_new_bare = True
+            continue
+        kind, kinds, _location = classify_lesson(line)
+        if kind == "lesson":
+            lessons.append((line, kinds))
+        elif kind == "invalid":
+            invalid_lines.append(line)
+
+    if invalid_lines:
+        print(
+            "ERROR: GitHub Issue #%s has [LESSONS] line(s) without a usable guard:"
+            % data.get("number"),
+            file=sys.stderr,
+        )
+        for line in invalid_lines:
+            print("  %s" % line.strip(), file=sys.stderr)
+        print(LESSON_HELP, file=sys.stderr)
+        sys.exit(1)
+
+    if not lessons and not no_new_reason:
+        if no_new_bare:
+            print(
+                "ERROR: GitHub Issue #%s has a [LESSONS] 'No new lessons:' line without a reason."
+                % data.get("number"),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "ERROR: GitHub Issue #%s has no encoded lesson in [LESSONS] and no "
+                "'No new lessons: <reason>' line." % data.get("number"),
+                file=sys.stderr,
+            )
+        print(LESSON_HELP, file=sys.stderr)
+        sys.exit(1)
+
+    docs_only = [
+        line
+        for line, kinds in lessons
+        # Same markdown tolerance as the kinds: "**Why not further left**: x".
+        if set(kinds) <= {"docs", "memory"} and not WHY_RE.search(MARKDOWN_RE.sub("", line))
+    ]
+    if docs_only:
+        print(
+            "ERROR: GitHub Issue #%s encodes a lesson only in docs/memory without "
+            "'why not further left: <reason>':" % data.get("number"),
+            file=sys.stderr,
+        )
+        for line in docs_only:
+            print("  %s" % line.strip(), file=sys.stderr)
+        print(
+            "Encode each lesson as far left as it will go: script/test/lint/hook/ci first,\n"
+            "then skill, then docs/memory. Say why a docs-only guard cannot move left.\n"
+            "  %s" % LESSON_EXAMPLE,
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 print(
-    "Verified GitHub Issue #%s: all 4 attributed lifecycle stages ([PLAN], [IMPLEMENTATION], [TESTING], [REVIEW]) are documented."
-    % data.get("number")
+    "Verified GitHub Issue #%s: all %d attributed lifecycle stages (%s) are documented, in order."
+    % (data.get("number"), len(STAGES), ", ".join("[%s]" % stage for stage in STAGES))
 )
 PY
     ;;
@@ -602,7 +1284,7 @@ PY
       exit 1
     fi
     if ! "$0" verify "$ISSUE_NUM"; then
-      echo "ERROR: Refusing to close issue #$ISSUE_NUM: verification failed (all four attributed stage comments must exist)." >&2
+      echo "ERROR: Refusing to close issue #$ISSUE_NUM: verification failed (every attributed stage must exist in order, including [LESSONS] unless LESSONS_REQUIRED=\"false\")." >&2
       exit 1
     fi
     gh issue close "$ISSUE_NUM"

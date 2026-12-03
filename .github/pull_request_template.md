@@ -6,8 +6,8 @@ Refs #N
 Do not use GitHub auto-closing keywords (Closes, Fixes, Resolves, and their
 variants) with an issue number in this PR, a commit message, or a comment.
 Issues are closed only by `./scripts/gh-issue-workflow.sh close N` after the
-four attributed stage comments (plan, implementation, testing, review) are
-verified.
+five attributed stage comments (plan, implementation, testing, review, lessons)
+are verified.
 -->
 
 ## What changed
@@ -25,8 +25,8 @@ Models: plan: `<agent/model>` · build: `<agent/model>` · review: `<agent/model
 
 Paste the tail of each command:
 
-- `./scripts/test-workflow.sh`
 - `./scripts/verify-all.sh`
+- `./scripts/test-workflow.sh`
 
 <!-- Required by CI: scripts/check-title.sh validates agent PR titles, and the
 `Opened by ...` footer below is how it recognises an agent-opened PR. -->

@@ -47,6 +47,8 @@ FORBIDDEN_FILENAMES = (
     ".env",
 )
 
+FORBIDDEN_FILENAMES_LOWER = frozenset(n.lower() for n in FORBIDDEN_FILENAMES)
+
 # Regex patterns matching potential leaked secrets, private keys, or personal home paths
 PATTERN_PEM_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 PATTERN_JWT = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -93,9 +95,11 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
                 if skip in dirs:
                     dirs.remove(skip)
 
-            for f in files:
-                rel_path = os.path.relpath(os.path.join(root, f), self.repo_root)
-                if f in FORBIDDEN_FILENAMES and f != ".env.example":
+            for name in files:
+                rel_path = os.path.relpath(os.path.join(root, name), self.repo_root)
+                # Case-insensitive, like the pre-commit hooks: CONFIG.JSON is still config.json.
+                f = name.lower()
+                if f in FORBIDDEN_FILENAMES_LOWER and f != ".env.example":
                     forbidden_found.append(rel_path)
                 elif f.startswith(".env.") and f != ".env.example":
                     forbidden_found.append(rel_path)
@@ -239,6 +243,16 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             shutil.copy2(pre_commit_src, os.path.join(hooks_dir, "pre-commit"))
             shutil.copy2(commit_msg_src, os.path.join(hooks_dir, "commit-msg"))
             shutil.copy2(pre_push_src, os.path.join(hooks_dir, "pre-push"))
+            # The kit hooks read .agent-workflow.conf (data only) for UI gates,
+            # size limits, and extra pre-commit excludes; repository-owned checks
+            # live in .githooks/pre-commit.d/. Both must exist in the fixture.
+            shutil.copy2(
+                os.path.join(self.repo_root, ".agent-workflow.conf"),
+                os.path.join(tmpdir, ".agent-workflow.conf"),
+            )
+            pre_commit_d_src = os.path.join(self.repo_root, ".githooks", "pre-commit.d")
+            if os.path.isdir(pre_commit_d_src):
+                shutil.copytree(pre_commit_d_src, os.path.join(hooks_dir, "pre-commit.d"))
             subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=tmpdir, check=True)
 
             # 1. Clean file + synthetic email passes both pre-commit and commit-msg
@@ -749,6 +763,10 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             os.chmod(fake_gh, 0o755)
             evidence_root = os.path.join(tmp, "evidence-repo")
             os.makedirs(evidence_root)
+            shutil.copy2(
+                os.path.join(self.repo_root, ".agent-workflow.conf"),
+                os.path.join(evidence_root, ".agent-workflow.conf"),
+            )
             env = os.environ.copy()
             env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
             env["GH_LOG"] = log
@@ -782,6 +800,9 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             self.assertEqual(planned.returncode, 0, planned.stderr)
             os.remove(log)
 
+            # The stub gh does not serve issue comments, so hand the plan text to
+            # the script the way a readable plan comment would.
+            env["AQM_UI_EVIDENCE_PLAN"] = "UI evidence: none\n"
             opted_out = run(["comment", "7", "testing", "No emulator UI was exercised.",
                              "--agent", "t3-code", "--model", "gemini-4-neon", "--effort", "high"])
             self.assertEqual(opted_out.returncode, 0, opted_out.stderr)
@@ -810,7 +831,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             statement_only = run(["comment", "7", "testing", "No emulator UI was exercised.",
                                   "--agent", "t3-code", "--model", "gemini-4-neon", "--effort", "high"])
             self.assertNotEqual(statement_only.returncode, 0, statement_only.stderr)
-            self.assertIn("collector-only opt-out is not permitted", statement_only.stderr)
+            self.assertIn("opt-out is not permitted", statement_only.stderr)
             self.assertFalse(os.path.exists(log), "gh must not post a testing comment without both screenshots")
 
             ui_dir = os.path.join(evidence_root, "app", "src", "main", "java", "com", "aiquotamonitor", "ui")
@@ -844,7 +865,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
                 ["sh", hook, msg_file], cwd=evidence_root, capture_output=True, text=True,
             )
             self.assertEqual(blocked.returncode, 0, blocked.stderr)
-            receipt_file = os.path.join(evidence_root, ".aqm-ui-evidence", "7", "receipt")
+            receipt_file = os.path.join(evidence_root, ".agent-ui-evidence", "7", "receipt")
             with open(receipt_file, "r", encoding="utf-8") as fh:
                 orig_receipt = fh.read()
             with open(receipt_file, "w", encoding="utf-8") as fh:
@@ -855,7 +876,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             self.assertNotEqual(bad_sha.returncode, 0, bad_sha.stderr)
             self.assertIn("sha256", bad_sha.stderr)
             with open(receipt_file, "w", encoding="utf-8") as fh:
-                fh.write(re.sub(r"^image=.*$", "image=.aqm-ui-evidence/7/before.sub/evil.png", orig_receipt, flags=re.M))
+                fh.write(re.sub(r"^image=.*$", "image=.agent-ui-evidence/7/before.sub/evil.png", orig_receipt, flags=re.M))
             bad_img = subprocess.run(
                 ["sh", hook, msg_file], cwd=evidence_root, capture_output=True, text=True,
             )

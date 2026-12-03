@@ -18,20 +18,61 @@
 #       --base-sha <sha> --head-sha <sha> [--bot-commit] [--force-agent]
 #
 # Environment:
-#   AQM_BASE_SHA / AQM_HEAD_SHA   commit range inspected on a pull request
-#   AQM_CT_*                      set by this script for the embedded checker
+#   AWK_BASE_SHA / AWK_HEAD_SHA   commit range inspected on a pull request
+#                                 (AQM_BASE_SHA / AQM_HEAD_SHA also accepted)
+#   AWK_OWNER_DISPLAY             overrides OWNER_DISPLAY from
+#                                 .agent-workflow.conf in the body footer
+#   AWK_CT_*                      set by this script for the embedded checker
 
 set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+CONF_FILE="$SCRIPT_REPO_ROOT/.agent-workflow.conf"
+
+# Read one KEY="VALUE" pair from .agent-workflow.conf without sourcing it.
+conf_get() {
+  _conf_key=$1
+  _conf_default=${2:-}
+  if [ ! -f "$CONF_FILE" ]; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*${_conf_key}[[:space:]]*=" "$CONF_FILE"; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  _conf_value=$(sed -n "s/^[[:space:]]*${_conf_key}[[:space:]]*=[[:space:]]*//p" "$CONF_FILE" | tail -n 1)
+  case "$_conf_value" in
+    \"*\")
+      _conf_value=${_conf_value#\"}
+      _conf_value=${_conf_value%\"}
+      ;;
+    \'*\')
+      _conf_value=${_conf_value#\'}
+      _conf_value=${_conf_value%\'}
+      ;;
+  esac
+  printf '%s' "$_conf_value"
+}
 
 mode=""
 title=""
 body=""
 bot_commit=0
 force_agent=0
-base_sha="${AQM_BASE_SHA:-}"
-head_sha="${AQM_HEAD_SHA:-}"
+base_sha="${AWK_BASE_SHA:-${AQM_BASE_SHA:-}}"
+head_sha="${AWK_HEAD_SHA:-${AQM_HEAD_SHA:-}}"
 event_name="${GITHUB_EVENT_NAME:-}"
 event_path="${GITHUB_EVENT_PATH:-}"
+owner_display="${AWK_OWNER_DISPLAY:-${AQM_OWNER_DISPLAY:-}}"
+
+if [ -z "$owner_display" ]; then
+  owner_display=$(conf_get OWNER_DISPLAY "Deji")
+fi
+if [ -z "$owner_display" ]; then
+  owner_display="Deji"
+fi
 
 usage() {
   cat <<'USAGE'
@@ -168,8 +209,10 @@ AQM_CT_BASE="$base_sha"
 AQM_CT_HEAD="$head_sha"
 AQM_CT_EVENT_NAME="$event_name"
 AQM_CT_EVENT_PATH="$event_path"
+AQM_CT_OWNER_DISPLAY="$owner_display"
 export AQM_CT_MODE AQM_CT_TITLE AQM_CT_BODY AQM_CT_FORCE AQM_CT_BOT_COMMIT
 export AQM_CT_BASE AQM_CT_HEAD AQM_CT_EVENT_NAME AQM_CT_EVENT_PATH
+export AQM_CT_OWNER_DISPLAY
 
 python3 - <<'PY'
 import json
@@ -199,7 +242,6 @@ PR_TITLE = re.compile(
 ISSUE_TITLE = re.compile(
     r"^\[[a-z0-9][a-z0-9-]*( [a-z0-9][a-z0-9._/-]* (low|medium|high|xhigh|default))?\] .+$"
 )
-FOOTER = re.compile(r"Opened by .*Deji's build (agent|bot)\.", re.IGNORECASE)
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 AUTOCLOSE_RE = re.compile(
     r"(?i)(?:^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?[ \t]+(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+"
@@ -209,6 +251,16 @@ AUTOCLOSE_RE = re.compile(
 def env(name, default=""):
     value = os.environ.get(name)
     return default if value is None else value
+
+
+owner_display = env("AQM_CT_OWNER_DISPLAY") or "Deji"
+FOOTER = re.compile(
+    # An untouched template placeholder ("Opened by <Agent>, ...") is not an
+    # agent marker: a human may leave it in place by accident. A literal
+    # `<Agent>` token never starts a real agent footer.
+    r"Opened by (?!<Agent>).*(%s's )?build (agent|bot)\." % re.escape(owner_display),
+    re.IGNORECASE,
+)
 
 
 def load_event(path, name):

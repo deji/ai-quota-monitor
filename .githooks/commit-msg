@@ -6,9 +6,12 @@
 #
 # Four checks, in order:
 #   1. secret / personal-identifier / local-path hygiene   (always runs)
-#   2. no auto-closing keywords (always runs) + issue ref  (AQM_SKIP_ISSUE_REF=1 skips the ref only)
-#   3. bot (agent/model) attribution                       (AQM_SKIP_ATTRIBUTION=1 skips)
-#   4. UI before-shot receipt for a staged UI change       (AQM_SKIP_ISSUE_REF=1 or a real merge skips)
+#   2. no auto-closing keywords (always runs) + issue ref  (AWK_SKIP_ISSUE_REF=1 skips the ref only)
+#   3. bot (agent/model) attribution                       (AWK_SKIP_ATTRIBUTION=1 skips)
+#   4. UI before-shot receipt for a staged UI change       (only when UI evidence is enabled)
+#
+# Settings come from `.agent-workflow.conf` at the repository root. That file is
+# data only: it is parsed key by key below and never sourced.
 #
 # The body is POSIX sh on purpose: scripts/gh-issue-workflow.sh and
 # scripts/agent-commit.sh reuse this hook as `sh .githooks/commit-msg <file>` to
@@ -29,6 +32,53 @@ FAILED=0
 fail() {
   printf 'commit-msg: %s\n' "$1" >&2
   FAILED=1
+}
+
+# --------------------------------------------------------------------------
+# .agent-workflow.conf — read one KEY="VALUE" pair, never evaluate the file.
+# --------------------------------------------------------------------------
+
+CONF_CACHE=""
+
+conf_path() {
+  if [ -z "$CONF_CACHE" ]; then
+    _conf_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -z "$_conf_root" ]; then
+      _conf_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd || true)
+    fi
+    if [ -n "$_conf_root" ]; then
+      CONF_CACHE="$_conf_root/.agent-workflow.conf"
+    else
+      CONF_CACHE="/nonexistent/.agent-workflow.conf"
+    fi
+  fi
+  printf '%s' "$CONF_CACHE"
+}
+
+conf_get() {
+  _conf_key=$1
+  _conf_default=${2:-}
+  _conf_file=$(conf_path)
+  if [ ! -f "$_conf_file" ]; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*${_conf_key}[[:space:]]*=" "$_conf_file"; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  _conf_value=$(sed -n "s/^[[:space:]]*${_conf_key}[[:space:]]*=[[:space:]]*//p" "$_conf_file" | tail -n 1)
+  case "$_conf_value" in
+    \"*\")
+      _conf_value=${_conf_value#\"}
+      _conf_value=${_conf_value%\"}
+      ;;
+    \'*\')
+      _conf_value=${_conf_value#\'}
+      _conf_value=${_conf_value%\'}
+      ;;
+  esac
+  printf '%s' "$_conf_value"
 }
 
 # --------------------------------------------------------------------------
@@ -101,7 +151,7 @@ for path in $(grep -Eo '/(Users|home)/[A-Za-z0-9][A-Za-z0-9._-]*' "$message_file
   local_paths="$local_paths $path"
 done
 if [ -n "$local_paths" ]; then
-  fail "local home path(s) in the commit message:$local_paths — use \$HOME or a documented placeholder such as ~/.config/ai-quota-monitor"
+  fail "local home path(s) in the commit message:$local_paths — use \$HOME or a documented placeholder such as ~/.config/example"
 fi
 
 bad_emails=""
@@ -111,6 +161,7 @@ for addr in $(grep -Eo '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$messag
     *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid) ;;
     noreply@github.com) ;;
     *@users.noreply.github.com) ;;
+    git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht) ;;
     *) bad_emails="$bad_emails $addr" ;;
   esac
 done
@@ -133,9 +184,9 @@ fi
 
 # --------------------------------------------------------------------------
 # Check 2 — no GitHub auto-closing keywords (always runs), and a GitHub Issue
-# reference (skipped for real merges and when AQM_SKIP_ISSUE_REF=1).
+# reference (skipped for real merges and when AWK_SKIP_ISSUE_REF=1).
 #
-# Issues are closed by scripts/gh-issue-workflow.sh after the four stage
+# Issues are closed by scripts/gh-issue-workflow.sh after the lifecycle stage
 # comments are verified; a commit message, merge commit, or comment that says
 # "Fixes #12" would close an issue nobody validated.
 # --------------------------------------------------------------------------
@@ -146,22 +197,35 @@ fi
 
 stripped=$(git stripspace --strip-comments < "$message_file" 2>/dev/null || cat "$message_file")
 
+skip_issue_ref=${AWK_SKIP_ISSUE_REF:-${AQM_SKIP_ISSUE_REF:-0}}
+skip_attribution=${AWK_SKIP_ATTRIBUTION:-${AQM_SKIP_ATTRIBUTION:-0}}
+require_issue_ref=${AWK_REQUIRE_ISSUE_REF:-${AQM_REQUIRE_ISSUE_REF:-0}}
+
 # Only a real in-progress Git merge (MERGE_HEAD present) is a merge commit.
 # A message that merely starts with "Merge " is not: it must still carry an
 # issue reference and must still satisfy the UI before-shot receipt check.
-is_merge_commit=0
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -e "$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true)" ]; then
-  is_merge_commit=1
+in_work_tree=0
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  in_work_tree=1
 fi
 
-if [ "${AQM_SKIP_ISSUE_REF:-0}" != "1" ] && [ "$is_merge_commit" -eq 0 ]; then
+is_merge_commit=0
+if [ "$in_work_tree" -eq 1 ]; then
+  # A MERGE_HEAD file that is empty or holds a bogus object is not a merge:
+  # resolve it to an actual commit before trusting it.
+  if git rev-parse --verify --quiet "MERGE_HEAD^{commit}" >/dev/null 2>&1; then
+    is_merge_commit=1
+  fi
+fi
+
+if [ "$skip_issue_ref" != "1" ] && [ "$is_merge_commit" -eq 0 ]; then
   has_ref=0
   if printf '%s\n' "$stripped" | grep -Eq '#[0-9]+'; then
     has_ref=1
   fi
 
   origin_url=$(git remote get-url origin 2>/dev/null || true)
-  if [ -n "$origin_url" ] || [ "${AQM_REQUIRE_ISSUE_REF:-0}" = "1" ]; then
+  if [ -n "$origin_url" ] || [ "$require_issue_ref" = "1" ]; then
     if [ "$has_ref" -eq 0 ]; then
       fail "missing GitHub Issue reference: add a 'Refs #<number>' line (open the issue with ./scripts/gh-issue-workflow.sh create)"
     fi
@@ -193,7 +257,7 @@ email_is_reserved() {
   printf '%s' "$1" | grep -Eq '^[^<>[:space:]@]+@[^<>[:space:]@]+\.invalid$'
 }
 
-if [ "${AQM_SKIP_ATTRIBUTION:-0}" != "1" ]; then
+if [ "$skip_attribution" != "1" ]; then
   author_ident=$(git var GIT_AUTHOR_IDENT 2>/dev/null || true)
   author_name=$(printf '%s\n' "$author_ident" | sed -n 's/^\(.*\) <[^>]*>.*$/\1/p')
   author_email=$(printf '%s\n' "$author_ident" | sed -n 's/^.* <\([^>]*\)>.*$/\1/p')
@@ -245,14 +309,30 @@ fi
 
 # --------------------------------------------------------------------------
 # Check 4 — a UI commit is rejected until before-shot registered the pre-change
-# screenshot. Skipped when this hook is reused to scrub a GitHub comment
-# (AQM_SKIP_ISSUE_REF=1). A real merge commit (MERGE_HEAD present) is not a new
-# UI edit; the branch commits were checked when they were made.
+# screenshot. Runs only when `.agent-workflow.conf` enables UI evidence AND sets
+# a non-empty UI path regex. Skipped when this hook is reused to scrub a GitHub
+# comment (AWK_SKIP_ISSUE_REF=1). A real merge commit (MERGE_HEAD present) is not
+# a new UI edit; the branch commits were checked when they were made.
 # --------------------------------------------------------------------------
 
-if [ "${AQM_SKIP_ISSUE_REF:-0}" != "1" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ "$is_merge_commit" -eq 0 ]; then
-  ui_staged=$(git diff --cached --name-only | grep -E '^(app/src/main/res/|app/src/main/java/com/aiquotamonitor/ui/|app/src/main/java/com/aiquotamonitor/widget/)' || true)
-  if [ -n "$ui_staged" ]; then
+ui_enabled=${AWK_UI_EVIDENCE_ENABLED:-${AQM_UI_EVIDENCE_ENABLED:-}}
+if [ -z "$ui_enabled" ]; then
+  ui_enabled=$(conf_get UI_EVIDENCE_ENABLED "false")
+fi
+ui_path_regex=${AWK_UI_PATH_REGEX:-${AQM_UI_PATH_REGEX:-}}
+if [ -z "$ui_path_regex" ]; then
+  ui_path_regex=$(conf_get UI_PATH_REGEX "")
+fi
+
+if [ "$ui_enabled" = "true" ] && [ -n "$ui_path_regex" ] && \
+   [ "$skip_issue_ref" != "1" ] && [ "$in_work_tree" -eq 1 ] && [ "$is_merge_commit" -eq 0 ]; then
+  ui_staged=$(git diff --cached --name-only | grep -E -e "$ui_path_regex")
+  ui_grep_status=$?
+  if [ "$ui_grep_status" -ge 2 ]; then
+    # grep exits 2 for an invalid ERE: fail closed instead of treating the
+    # broken pattern as "no UI files staged".
+    fail "UI_PATH_REGEX is not a valid extended regular expression"
+  elif [ -n "$ui_staged" ]; then
     issue=$(grep -Eo '#[0-9]+' "$message_file" | head -n 1 | tr -d '#')
     if [ -z "$issue" ]; then
       fail "a UI change needs an issue number so the before screenshot can be checked"
@@ -260,7 +340,7 @@ if [ "${AQM_SKIP_ISSUE_REF:-0}" != "1" ] && git rev-parse --is-inside-work-tree 
       fail "the issue number for the before-shot receipt is invalid"
     else
       root=$(git rev-parse --show-toplevel)
-      receipt="$root/.aqm-ui-evidence/$issue/receipt"
+      receipt="$root/.agent-ui-evidence/$issue/receipt"
       if [ ! -f "$receipt" ]; then
         fail "capture the before screenshot before changing UI files; run ./scripts/gh-issue-workflow.sh before-shot $issue --attach \"\$TMPDIR/before.png#Before: previous screen\""
       else
@@ -274,8 +354,8 @@ if [ "${AQM_SKIP_ISSUE_REF:-0}" != "1" ] && git rev-parse --is-inside-work-tree 
             image_rel=$(grep '^image=' "$receipt" | head -n 1 | cut -d= -f2-)
             valid_image_rel=0
             case "$image_rel" in
-              ".aqm-ui-evidence/$issue/before."*)
-                suffix="${image_rel#.aqm-ui-evidence/$issue/before.}"
+              ".agent-ui-evidence/$issue/before."*)
+                suffix="${image_rel#.agent-ui-evidence/$issue/before.}"
                 case "$suffix" in
                   ""|*/*|*..*)
                     fail "the before-shot receipt image path is invalid"
