@@ -95,8 +95,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
    refused with a warning and never bound.
 
    `lanTrustedNetworks` gates that listener **fail-closed**. Each entry is
-   `{"name": "<label>", "subnet": "<RFC1918 CIDR>", "gatewayMac": "<optional
-   aa:bb:cc:dd:ee:ff>"}`. `python3 -m collector lan-trust --write` fingerprints
+   `{"name": "<label>", "subnet": "<RFC1918 CIDR>"}` with a `gatewayMac` key
+   (`aa:bb:cc:dd:ee:ff`) when the router should be pinned.
+   `python3 -m collector lan-trust --write` fingerprints
    the current network (interface IPv4 and prefix, default gateway, gateway MAC)
    and appends it, deduplicated by subnet plus gateway MAC, so run it once on
    every home network you trust. Without `--write` the command only prints the
