@@ -249,19 +249,14 @@ def main() -> None:
             lan_trusted_networks=trusted_network_entries(cfg),
         )
         print(f"Starting Tailscale Quota Daemon on http://{host}:{port}")
-        if lan_host_spec and not trusted_network_entries(cfg):
-            print(
-                "LAN listener disabled: lanHost is set but lanTrustedNetworks is empty. "
-                "Add this network with: python3 -m collector lan-trust --write",
-                file=sys.stderr,
-            )
-        elif lan_host_spec:
+        # An empty trust list is reported once by QuotaHTTPServer's LAN watcher.
+        if lan_host_spec and trusted_network_entries(cfg):
             print(
                 "LAN listener enabled "
                 f"(lanHost={lan_host_spec}; trusted networks={len(trusted_network_entries(cfg))}; "
                 "HMAC-signed requests only, never a bearer token)"
             )
-        else:
+        elif not lan_host_spec:
             print("LAN listener disabled (set lanHost or --lan-host to enable it)")
         try:
             server.serve_forever()

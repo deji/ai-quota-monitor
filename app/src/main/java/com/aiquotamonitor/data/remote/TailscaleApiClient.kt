@@ -70,7 +70,9 @@ private val LOCAL_COLLECTOR_SUFFIXES = listOf(".local", ".home.arpa", ".home", "
  * `evil.homeexample.com` and a bare `.lan` are not local names.
  */
 internal fun isLocalCollectorName(host: String): Boolean {
-    val lowerHost = host.lowercase()
+    // A trailing root dot (`mac-mini.local.`) is the same name; strip it so it
+    // cannot skip the private-only DNS guard.
+    val lowerHost = host.trimEnd('.').lowercase()
     return LOCAL_COLLECTOR_SUFFIXES.any { suffix ->
         lowerHost.endsWith(suffix) && lowerHost.length > suffix.length
     }

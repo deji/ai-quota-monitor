@@ -30,6 +30,7 @@ from collector.server import (
     RequestSignatureVerifier,
     compute_request_signature,
 )
+import collector.server as server_module
 from collector.storage import QuotaStorage
 
 TOKEN = "test-token-0000"
@@ -358,6 +359,23 @@ class TestRequestSignature(unittest.TestCase):
         reused = _header(now["t"], CONTRACT_NONCE)
         self.assertTrue(verifier.verify(reused, "GET", "/v1/quota"))
 
+    def test_rejects_replay_of_a_future_skewed_signature_until_it_expires(self):
+        # Client clock 100s ahead: t stays valid until now = t + 120, so the nonce
+        # must be remembered that long, not just 120s after it was first seen.
+        now = {"t": CONTRACT_T - 100}
+        verifier = RequestSignatureVerifier(TOKEN, clock=lambda: now["t"])
+        header = _header(CONTRACT_T, CONTRACT_NONCE)
+        self.assertTrue(verifier.verify(header, "GET", "/v1/quota"))
+        now["t"] = CONTRACT_T - 100 + 121
+        self.assertFalse(verifier.verify(header, "GET", "/v1/quota"))
+        now["t"] = CONTRACT_T + 120
+        self.assertFalse(verifier.verify(header, "GET", "/v1/quota"))
+
+    def test_rejects_unexpected_header_fields(self):
+        verifier = RequestSignatureVerifier(TOKEN, clock=lambda: CONTRACT_T)
+        header = _header(CONTRACT_T, CONTRACT_NONCE) + ",foo=bar"
+        self.assertFalse(verifier.verify(header, "GET", "/v1/quota"))
+
     def test_rejects_wrong_signature(self):
         verifier = RequestSignatureVerifier(TOKEN, clock=lambda: CONTRACT_T)
         wrong = CONTRACT_HEX[:-1] + ("0" if CONTRACT_HEX[-1] != "0" else "1")
@@ -584,17 +602,26 @@ class TestLanWatcher(_ListenerTestCase):
             first = server._lan_server
         self.assertIsNotNone(first)
 
-        # 127.0.0.2 is not assigned on macOS, so the bind fails; the old
+        # Simulate the bind failure: Linux routes all of 127.0.0.0/8 to lo, so an
+        # unassigned loopback address only fails to bind on macOS. The old
         # listener must be gone and the failure retried without raising.
-        state["addr"] = "127.0.0.2"
-        server._lan_tick()
-        self.assertIsNone(server.lan_address)
-        with server._lan_lock:
-            self.assertIsNone(server._lan_server)
-        self.assertEqual(first.socket.fileno(), -1)
+        real_server_cls = server_module.ThreadingHTTPServer
 
-        server._lan_tick()
-        self.assertIsNone(server.lan_address)
+        def failing_bind(address, handler, *args, **kwargs):
+            if address[0] == "127.0.0.2":
+                raise OSError("simulated bind failure")
+            return real_server_cls(address, handler, *args, **kwargs)
+
+        state["addr"] = "127.0.0.2"
+        with patch("collector.server.ThreadingHTTPServer", side_effect=failing_bind):
+            server._lan_tick()
+            self.assertIsNone(server.lan_address)
+            with server._lan_lock:
+                self.assertIsNone(server._lan_server)
+            self.assertEqual(first.socket.fileno(), -1)
+
+            server._lan_tick()
+            self.assertIsNone(server.lan_address)
 
         state["addr"] = "127.0.0.1"
         server._lan_tick()

@@ -8,6 +8,7 @@ import java.net.InetAddress
 import java.net.UnknownHostException
 import okhttp3.Dns
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
@@ -149,6 +150,25 @@ class TailscaleApiClientTest {
                 // Expected
             }
         }
+    }
+
+    @Test
+    fun localNameGuardRefusesPublicResolutionForTrailingDotNames() {
+        for (host in listOf("mac-mini.local.", "mac-mini.home.arpa.", "COLLECTOR.LAN.")) {
+            val dns = LocalNameGuardedDns(dnsReturning(address(8, 8, 8, 8)))
+            try {
+                dns.lookup(host)
+                fail("A public resolution for '$host' must be refused")
+            } catch (_: UnknownHostException) {
+                // Expected
+            }
+        }
+    }
+
+    @Test
+    fun bothDefaultClientsInstallTheLocalNameGuard() {
+        assertTrue(TailscaleApiClient.defaultBearerClient().dns is LocalNameGuardedDns)
+        assertTrue(TailscaleApiClient.defaultLanClient().dns is LocalNameGuardedDns)
     }
 
     @Test

@@ -61,7 +61,7 @@ def _parse_signature_header(value: Optional[str]):
     raw_t = fields.get("t")
     nonce = fields.get("n")
     signature = fields.get("s")
-    if raw_t is None or nonce is None or signature is None:
+    if set(fields) != {"t", "n", "s"}:
         return None
     try:
         t = int(raw_t)
@@ -109,11 +109,13 @@ class RequestSignatureVerifier:
         if not hmac.compare_digest(expected, signature):
             return False
         with self._lock:
-            cutoff = now - self._window
-            self._seen = {seen: at for seen, at in self._seen.items() if at >= cutoff}
+            # Remember each nonce until its timestamp can no longer pass the window
+            # check (t + window), not for a window after it was first seen: a
+            # future-skewed t stays valid longer than `now + window`.
+            self._seen = {seen: expiry for seen, expiry in self._seen.items() if expiry >= now}
             if nonce in self._seen:
                 return False
-            self._seen[nonce] = now
+            self._seen[nonce] = t + self._window
         return True
 
 
