@@ -197,14 +197,14 @@ class QuotaViewModel(
     fun primeGrok() {
         viewModelScope.launch {
             _isPriming.value = true
-            val isBlankEndpoint = settings.value.tailscaleUrl.isBlank()
+            val isBlankEndpoint = !settings.value.hasCollectorTransport
             val result = repository.primeGrok()
             _isPriming.value = false
             if (result.isSuccess) {
                 if (isBlankEndpoint) {
-                    _userMessage.value = "Grok OAuth token primed (Offline Simulation — no Tailscale daemon endpoint configured)"
+                    _userMessage.value = "Grok OAuth token primed (Offline Simulation — no collector endpoint configured)"
                 } else {
-                    _userMessage.value = "Grok OAuth token primed successfully via Tailscale daemon"
+                    _userMessage.value = "Grok OAuth token primed successfully via collector"
                 }
             } else {
                 _userMessage.value = "Prime failed: ${result.exceptionOrNull()?.message}"

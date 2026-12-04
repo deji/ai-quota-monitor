@@ -3,6 +3,8 @@ package com.aiquotamonitor.data.repository
 import android.content.Context
 import com.aiquotamonitor.data.local.PreferencesStore
 import com.aiquotamonitor.data.local.SeedData
+import com.aiquotamonitor.data.remote.CollectorEndpointSelector
+import com.aiquotamonitor.data.remote.CollectorPath
 import com.aiquotamonitor.data.remote.GistRelayClient
 import com.aiquotamonitor.data.remote.TailscaleApiClient
 import com.aiquotamonitor.domain.model.MAX_WIDE_WIDGET_SLOTS
@@ -135,35 +137,46 @@ class QuotaRepositoryImpl(
         notifyWidgets: Boolean = true
     ): Result<QuotaSnapshot> {
         val settings = settingsFlow.value
-        var tailscaleError: String? = null
+        val collectorFailures = mutableListOf<String>()
         var gistError: String? = null
 
-        // 1. Primary Path: Tailscale Live Daemon
-        if (settings.tailscaleUrl.isNotBlank()) {
+        // 1. Primary Paths: collector endpoints, last-good path first.
+        for (candidate in collectorCandidates(settings)) {
             try {
                 val liveSnapshot = if (isManual) {
                     tailscaleClient.triggerRefresh(
-                        baseUrl = settings.tailscaleUrl,
-                        token = settings.tailscaleToken.ifBlank { null }
+                        baseUrl = candidate.baseUrl,
+                        token = settings.tailscaleToken.ifBlank { null },
+                        auth = candidate.auth
                     )
                 } else {
                     tailscaleClient.fetchQuota(
-                        baseUrl = settings.tailscaleUrl,
-                        token = settings.tailscaleToken.ifBlank { null }
+                        baseUrl = candidate.baseUrl,
+                        token = settings.tailscaleToken.ifBlank { null },
+                        auth = candidate.auth
                     )
                 }
+                recordCollectorPath(candidate.path)
                 _syncErrorFlow.value = null
-                applyNewSnapshot(liveSnapshot, ConnectionState.TAILSCALE_LIVE, generation, notifyWidgets)
+                applyNewSnapshot(
+                    liveSnapshot,
+                    connectionStateFor(candidate.path),
+                    generation,
+                    notifyWidgets
+                )
                 return Result.success(liveSnapshot)
             } catch (e: Exception) {
-                tailscaleError = e.message ?: "Connection failed"
-                if (forceTailscale) {
-                    _connectionStateFlow.value = ConnectionState.OFFLINE
-                    _syncErrorFlow.value = "Tailscale refresh failed: $tailscaleError"
-                    return Result.failure(e)
-                }
-                // Fall through to Cloud Relay fallback
+                collectorFailures += "${candidate.path.label} unreachable (${e.message ?: "Connection failed"})"
+                // Fall through to the next collector path, then Cloud Relay.
             }
+        }
+
+        if (forceTailscale && collectorFailures.isNotEmpty()) {
+            // `forceTailscale` means "collector only, never fall back to the Gist relay".
+            _connectionStateFlow.value = ConnectionState.OFFLINE
+            val reason = "Collector refresh failed: ${collectorFailures.joinToString("; ")}"
+            _syncErrorFlow.value = reason
+            return Result.failure(IOException(reason))
         }
 
         // 2. Fallback Path: Encrypted Cloud Relay (Secret GitHub Gist)
@@ -184,10 +197,10 @@ class QuotaRepositoryImpl(
         }
 
         // 3. Fallback: Local Cache or Demo Seed Data
-        val errorParts = listOfNotNull(
-            tailscaleError?.let { "Tailscale live daemon unreachable ($it)" },
-            gistError?.let { "Cloud relay failed ($it)" }
-        )
+        val errorParts = buildList {
+            addAll(collectorFailures)
+            gistError?.let { add("Cloud relay failed ($it)") }
+        }
         val failureReason = if (errorParts.isNotEmpty()) {
             errorParts.joinToString("; ")
         } else if (!settings.hasUsableTransport) {
@@ -213,7 +226,8 @@ class QuotaRepositoryImpl(
         syncMutex.withLock {
             val generation = ++syncGeneration
             val settings = settingsFlow.value
-            if (settings.tailscaleUrl.isBlank()) {
+            val candidates = collectorCandidates(settings)
+            if (candidates.isEmpty()) {
                 // In demo / offline mode, simulate prime and clearly indicate offline demo status
                 val current = _snapshotFlow.value
                 val simulatedPrime = current.smartPrime.copy(
@@ -224,25 +238,31 @@ class QuotaRepositoryImpl(
                 )
                 val updatedSnapshot = current.copy(smartPrime = simulatedPrime)
                 applyNewSnapshot(updatedSnapshot, _connectionStateFlow.value, generation)
-                _syncErrorFlow.value = "Offline simulation: Grok primed locally (no Tailscale daemon configured)"
-                return@withContext Result.success(simulatedPrime)
+                _syncErrorFlow.value = "Offline simulation: Grok primed locally (no collector endpoint configured)"
+                return@withLock Result.success(simulatedPrime)
             }
 
-            try {
-                _lastSyncAttemptEpochMsFlow.value = clock()
-                val freshSnapshot = tailscaleClient.primeGrok(
-                    baseUrl = settings.tailscaleUrl,
-                    token = settings.tailscaleToken.ifBlank { null }
-                )
-                _syncErrorFlow.value = null
-                applyNewSnapshot(freshSnapshot, ConnectionState.TAILSCALE_LIVE, generation)
-                if (!freshSnapshot.smartPrime.primed) {
-                    _syncErrorFlow.value = "Grok token not primed: ${freshSnapshot.smartPrime.reason}"
+            _lastSyncAttemptEpochMsFlow.value = clock()
+            val failures = mutableListOf<String>()
+            for (candidate in candidates) {
+                try {
+                    val freshSnapshot = tailscaleClient.primeGrok(
+                        baseUrl = candidate.baseUrl,
+                        token = settings.tailscaleToken.ifBlank { null },
+                        auth = candidate.auth
+                    )
+                    recordCollectorPath(candidate.path)
+                    _syncErrorFlow.value = null
+                    applyNewSnapshot(freshSnapshot, connectionStateFor(candidate.path), generation)
+                    if (!freshSnapshot.smartPrime.primed) {
+                        _syncErrorFlow.value = "Grok token not primed: ${freshSnapshot.smartPrime.reason}"
+                    }
+                    return@withLock Result.success(freshSnapshot.smartPrime)
+                } catch (e: Exception) {
+                    failures += "${candidate.path.label} unreachable (${e.message ?: "Connection failed"})"
                 }
-                Result.success(freshSnapshot.smartPrime)
-            } catch (e: Exception) {
-                Result.failure(e)
             }
+            Result.failure(IOException("Grok prime failed: ${failures.joinToString("; ")}"))
         }
     }
 
@@ -254,23 +274,30 @@ class QuotaRepositoryImpl(
             merged
         }
 
-        if (updated.tailscaleUrl.isNotBlank()) {
+        val candidates = collectorCandidates(updated)
+        if (candidates.isNotEmpty()) {
             syncMutex.withLock {
                 val generation = ++syncGeneration
                 _lastSyncAttemptEpochMsFlow.value = clock()
-                try {
-                    val snapshot = tailscaleClient.updateActiveHours(
-                        baseUrl = updated.tailscaleUrl,
-                        token = updated.tailscaleToken.ifBlank { null },
-                        start = start,
-                        end = end
-                    )
-                    _syncErrorFlow.value = null
-                    applyNewSnapshot(snapshot, ConnectionState.TAILSCALE_LIVE, generation)
-                    Result.success(snapshot)
-                } catch (e: Exception) {
-                    Result.failure(e)
+                val failures = mutableListOf<String>()
+                for (candidate in candidates) {
+                    try {
+                        val snapshot = tailscaleClient.updateActiveHours(
+                            baseUrl = candidate.baseUrl,
+                            token = updated.tailscaleToken.ifBlank { null },
+                            start = start,
+                            end = end,
+                            auth = candidate.auth
+                        )
+                        recordCollectorPath(candidate.path)
+                        _syncErrorFlow.value = null
+                        applyNewSnapshot(snapshot, connectionStateFor(candidate.path), generation)
+                        return@withLock Result.success(snapshot)
+                    } catch (e: Exception) {
+                        failures += "${candidate.path.label} unreachable (${e.message ?: "Connection failed"})"
+                    }
                 }
+                Result.failure(IOException("Active hours sync failed: ${failures.joinToString("; ")}"))
             }
         } else {
             Result.success(_snapshotFlow.value)
@@ -282,6 +309,7 @@ class QuotaRepositoryImpl(
             val latest = preferencesStore.settingsFlow.value
             val merged = latest.copy(
                 tailscaleUrl = settings.tailscaleUrl,
+                lanUrl = settings.lanUrl,
                 tailscaleToken = settings.tailscaleToken,
                 gistId = settings.gistId,
                 gistAesKey = settings.gistAesKey,
@@ -298,6 +326,7 @@ class QuotaRepositoryImpl(
             val latest = preferencesStore.settingsFlow.value
             latest.copy(
                 tailscaleUrl = overrideSettings.tailscaleUrl,
+                lanUrl = overrideSettings.lanUrl,
                 tailscaleToken = overrideSettings.tailscaleToken,
                 gistId = overrideSettings.gistId,
                 gistAesKey = overrideSettings.gistAesKey,
@@ -324,20 +353,22 @@ class QuotaRepositoryImpl(
             } else {
                 if (loadValidCachedSnapshot() != null) ConnectionState.OFFLINE else ConnectionState.DEMO_SEED
             }
-            var tailscaleError: String? = null
+            val collectorFailures = mutableListOf<String>()
 
-            if (candidate.tailscaleUrl.isNotBlank()) {
+            for (collector in collectorCandidates(candidate)) {
                 try {
                     val liveSnapshot = tailscaleClient.triggerRefresh(
-                        baseUrl = candidate.tailscaleUrl,
-                        token = candidate.tailscaleToken.ifBlank { null }
+                        baseUrl = collector.baseUrl,
+                        token = candidate.tailscaleToken.ifBlank { null },
+                        auth = collector.auth
                     )
+                    recordCollectorPath(collector.path)
                     persistMergedSettings = overrideSettings != null
                     _syncErrorFlow.value = null
-                    applyNewSnapshot(liveSnapshot, ConnectionState.TAILSCALE_LIVE, generation)
+                    applyNewSnapshot(liveSnapshot, connectionStateFor(collector.path), generation)
                     return@withLock Result.success(liveSnapshot)
                 } catch (e: Exception) {
-                    tailscaleError = e.message ?: "Connection failed"
+                    collectorFailures += "${collector.path.label} unreachable (${e.message ?: "Connection failed"})"
                 }
             }
 
@@ -354,20 +385,21 @@ class QuotaRepositoryImpl(
                     return@withLock Result.success(relaySnapshot)
                 } catch (e: Exception) {
                     val gistError = e.message ?: "Decryption or network error"
-                    val combinedError = if (tailscaleError != null) {
-                        "Tailscale unreachable ($tailscaleError); Cloud relay failed ($gistError)"
-                    } else {
-                        "Cloud relay failed ($gistError)"
+                    val errorParts = buildList {
+                        addAll(collectorFailures)
+                        add("Cloud relay failed ($gistError)")
                     }
-                    _syncErrorFlow.value = combinedError
+                    _syncErrorFlow.value = errorParts.joinToString("; ")
                     if (generation == syncGeneration) {
                         _connectionStateFlow.value = restoreState
                     }
-                    return@withLock Result.failure(Exception(combinedError))
+                    return@withLock Result.failure(Exception(_syncErrorFlow.value))
                 }
             }
 
-            val errorMsg = "Tailscale live daemon unreachable ($tailscaleError)"
+            val errorMsg = collectorFailures.joinToString("; ").ifBlank {
+                "No collector endpoint configured to test"
+            }
             _syncErrorFlow.value = errorMsg
             if (generation == syncGeneration) {
                 _connectionStateFlow.value = restoreState
@@ -384,6 +416,7 @@ class QuotaRepositoryImpl(
                 preferencesStore.saveSettings(
                     latest.copy(
                         tailscaleUrl = candidate.tailscaleUrl,
+                        lanUrl = candidate.lanUrl,
                         tailscaleToken = candidate.tailscaleToken,
                         gistId = candidate.gistId,
                         gistAesKey = candidate.gistAesKey,
@@ -401,6 +434,7 @@ class QuotaRepositoryImpl(
             val latest = preferencesStore.settingsFlow.value
             val merged = latest.copy(
                 tailscaleUrl = settings.tailscaleUrl,
+                lanUrl = settings.lanUrl,
                 tailscaleToken = settings.tailscaleToken,
                 gistId = settings.gistId,
                 gistAesKey = settings.gistAesKey,
@@ -520,6 +554,24 @@ class QuotaRepositoryImpl(
         }
     }
 
+    /**
+     * Configured collector candidates in attempt order. Reads the persisted last-good path
+     * without taking `settingsMutex`, so callers already holding `syncMutex` never nest it.
+     */
+    private fun collectorCandidates(settings: SyncSettings) = CollectorEndpointSelector.candidates(
+        settings = settings,
+        lastGood = preferencesStore.getLastGoodCollectorPath()
+    )
+
+    private fun recordCollectorPath(path: CollectorPath) {
+        preferencesStore.saveLastGoodCollectorPath(path)
+    }
+
+    private fun connectionStateFor(path: CollectorPath): ConnectionState = when (path) {
+        CollectorPath.TAILSCALE -> ConnectionState.TAILSCALE_LIVE
+        CollectorPath.LAN -> ConnectionState.LAN_LIVE
+    }
+
     private fun applyNewSnapshot(
         snapshot: QuotaSnapshot,
         state: ConnectionState,
@@ -531,7 +583,10 @@ class QuotaRepositoryImpl(
         baseSnapshot = snapshot
         _snapshotFlow.value = snapshot
         _connectionStateFlow.value = state
-        if (state == ConnectionState.TAILSCALE_LIVE || state == ConnectionState.CLOUD_RELAY_SYNCED) {
+        if (state == ConnectionState.TAILSCALE_LIVE ||
+            state == ConnectionState.LAN_LIVE ||
+            state == ConnectionState.CLOUD_RELAY_SYNCED
+        ) {
             try {
                 preferencesStore.saveCachedSnapshotJson(json.encodeToString(snapshot))
             } catch (_: Exception) {}

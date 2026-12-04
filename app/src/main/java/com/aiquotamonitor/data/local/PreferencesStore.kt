@@ -2,6 +2,7 @@ package com.aiquotamonitor.data.local
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aiquotamonitor.data.remote.CollectorPath
 import com.aiquotamonitor.data.repository.SyncSettings
 import com.aiquotamonitor.domain.model.MAX_WIDE_WIDGET_SLOTS
 import com.aiquotamonitor.domain.model.QuotaPolarity
@@ -41,6 +42,7 @@ class PreferencesStore(
 
         return SyncSettings(
             tailscaleUrl = prefs.getString(KEY_TAILSCALE_URL, "") ?: "",
+            lanUrl = prefs.getString(KEY_LAN_URL, "") ?: "",
             tailscaleToken = secretStore.decrypt(encryptedToken),
             gistId = prefs.getString(KEY_GIST_ID, "") ?: "",
             gistAesKey = secretStore.decrypt(encryptedGistKey),
@@ -57,6 +59,7 @@ class PreferencesStore(
 
         prefs.edit()
             .putString(KEY_TAILSCALE_URL, settings.tailscaleUrl)
+            .putString(KEY_LAN_URL, settings.lanUrl)
             .putString(KEY_TAILSCALE_TOKEN, encryptedToken)
             .putString(KEY_GIST_ID, settings.gistId)
             .putString(KEY_GIST_KEY, encryptedGistKey)
@@ -73,6 +76,28 @@ class PreferencesStore(
 
     fun getCachedSnapshotJson(): String? {
         return prefs.getString(KEY_CACHED_SNAPSHOT, null)
+    }
+
+    /**
+     * Last collector path that successfully served a request, or `null` when none has
+     * worked yet. Used by [com.aiquotamonitor.data.remote.CollectorEndpointSelector] to
+     * try the reachable endpoint first.
+     */
+    fun getLastGoodCollectorPath(): CollectorPath? {
+        val name = prefs.getString(KEY_LAST_GOOD_COLLECTOR_PATH, null) ?: return null
+        return try {
+            CollectorPath.valueOf(name)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveLastGoodCollectorPath(path: CollectorPath?) {
+        if (path != null) {
+            prefs.edit().putString(KEY_LAST_GOOD_COLLECTOR_PATH, path.name).apply()
+        } else {
+            prefs.edit().remove(KEY_LAST_GOOD_COLLECTOR_PATH).apply()
+        }
     }
 
     fun savePolarity(polarity: QuotaPolarity) {
@@ -159,6 +184,8 @@ class PreferencesStore(
         val DEFAULT_HIDDEN_BUCKET_IDS: Set<String> = setOf("3p-5h", "3p-weekly")
 
         private const val KEY_TAILSCALE_URL = "tailscale_url"
+        private const val KEY_LAN_URL = "lan_url"
+        private const val KEY_LAST_GOOD_COLLECTOR_PATH = "collector_last_good_path"
         private const val KEY_TAILSCALE_TOKEN = "tailscale_token"
         private const val KEY_GIST_ID = "gist_id"
         private const val KEY_GIST_KEY = "gist_key"

@@ -46,7 +46,9 @@ fun ConnectCollectorCard(
     compact: Boolean = false
 ) {
     val isOfflineCache = connectionState == ConnectionState.OFFLINE
-    val isLive = connectionState == ConnectionState.TAILSCALE_LIVE || connectionState == ConnectionState.CLOUD_RELAY_SYNCED
+    val isLive = connectionState == ConnectionState.TAILSCALE_LIVE ||
+        connectionState == ConnectionState.LAN_LIVE ||
+        connectionState == ConnectionState.CLOUD_RELAY_SYNCED
 
     val badgeText = when {
         isOfflineCache -> "OFFLINE CACHE"
