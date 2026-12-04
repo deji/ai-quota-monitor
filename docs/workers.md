@@ -21,7 +21,9 @@ current.
   `.github/workflows/title-check.yml`, `.github/pull_request_template.md`, and
   the `agent-workflow-kit` block in `AGENTS.md`). Change those only through
   `agent-workflow-migrate`; `.agent-workflow.conf` is data.
-  `.githooks/pre-commit.d/` is repo-owned and the migrator never rewrites it.
+  `.githooks/pre-commit.d/` and `.githooks/pre-push.d/` are repo-owned and the
+  migrator never rewrites them. Both extensions pipe into the shared
+  `scripts/check-repo-forbidden-names.sh`, which is also repo-owned.
 - Dependency changes (`gradle/libs.versions.toml`, `build.gradle.kts` deps) need
   explicit authorization in the brief. Zero WebViews: UI is 100% native Compose.
 - One writer per branch/worktree; a dispatched worker does its own task and
@@ -85,7 +87,11 @@ Debugging pairing code; never substitute the emulator for the real device.
   and stop the emulator before a deploy.
 - `git config core.hooksPath .githooks` must be set in every worktree. The
   pre-commit hook reads `.agent-workflow.conf` and runs every executable in
-  `.githooks/pre-commit.d/`; `PRE_COMMIT_EXTRA_EXCLUDES` keeps the secret-regex fixtures in
+  `.githooks/pre-commit.d/`; the pre-push hook additionally runs every
+  executable in `.githooks/pre-push.d/` with the pushed ref lines on stdin, so
+  `--no-verify` commits are still checked. Both `10-repo-hygiene` extensions
+  pipe into `scripts/check-repo-forbidden-names.sh`.
+  `PRE_COMMIT_EXTRA_EXCLUDES` keeps the secret-regex fixtures in
   `collector/tests/test_repo_hygiene.py` out of the staged-diff secret scan.
 - Run Python with `PYTHONDONTWRITEBYTECODE=1` when a check compares trees;
   `__pycache__` is ignored but stale bytecode confuses test discovery.

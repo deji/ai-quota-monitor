@@ -18,7 +18,7 @@ Non-trivial work is coordinated through the harness's global skill — `t3-cheap
 
 ### GitHub Issue-First Lifecycle (`scripts/gh-issue-workflow.sh`) & Review Gates
 
-The kit (1.9.0) owns the loop; settings are data in `.agent-workflow.conf`, and stage 0 triage is `scripts/gh-triage.py`.
+The kit (1.10.0) owns the loop; settings are data in `.agent-workflow.conf`, and stage 0 triage is `scripts/gh-triage.py`.
 1. **Gate 0 — Issue + `## [PLAN]` (before code):**
    ```bash
    ./scripts/gh-issue-workflow.sh create "[t3-code] <title>" "<description>" "enhancement"
@@ -58,7 +58,7 @@ The coordinator runs this before merging any branch (implementers run targeted t
 ```
 
 This executes 5 automated gates:
-1. `.githooks/pre-commit` + repo-wide secret & PII scan (`test_repo_hygiene.py`)
+1. `.githooks/pre-commit` + repo-wide secret & PII scan (`test_repo_hygiene.py`); the same hygiene gate and `.githooks/pre-push.d/` extension run at push time (shared `scripts/check-repo-forbidden-names.sh`)
 2. Python collector unit test suite (`python3 -m unittest discover -s collector/tests -v`) plus the offline agent/workflow suite (`./scripts/test-workflow.sh`)
 3. Android lint, JUnit unit tests, and debug APK build (`./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug`) under a 5-minute wall-clock timeout (`AQM_GRADLE_TIMEOUT_SECONDS`, default `300`, auto-dumping `jstack` on timeout) plus a 3-minute per-task Gradle `Test` timeout in `app/build.gradle.kts`.
    - Never run `./gradlew` or `./scripts/verify-all.sh` concurrently across parallel worktrees against the same `~/.gradle` home; wait for sibling runs or isolate `GRADLE_USER_HOME`.
