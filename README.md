@@ -76,6 +76,37 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
    python3 -m collector serve --host tailscale --port 8741
    ```
 
+   **Optional home-LAN listener (same port).** The primary listener keeps the
+   bearer-token behaviour. Add `--lan-host auto` (or an explicit RFC1918 IPv4)
+   to also answer on the home Wi-Fi:
+
+   ```bash
+   python3 -m collector serve --host tailscale --lan-host auto
+   ```
+
+   `lanHost` in `~/.config/ai-quota-monitor/config.json` accepts `""` (default,
+   LAN listener off), `auto` (the IPv4 on the default-route interface, via
+   `/sbin/route -n get default` and `/usr/sbin/ipconfig getifaddr`), or an
+   explicit IPv4. `AQM_LAN_HOST` and `serve --lan-host` override the config
+   file. Only RFC1918 addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+   `192.168.0.0/16`) are ever bound; a public, loopback, or CGNAT result is
+   refused with a warning and never bound. A watcher re-resolves every 30
+   seconds, so a DHCP or Wi-Fi change rebinds or closes the LAN listener
+   without ever touching the primary listener.
+
+   The LAN listener **never accepts a bearer token**. Every LAN request carries
+   `X-AQM-Signature: t=<unix-seconds>,n=<16-64 hex nonce>,s=<hex HMAC-SHA256>`
+   over `METHOD\npath\nt\nnonce` (path without the query string), keyed by the
+   bearer token. Signatures are valid for 120 seconds and each nonce is
+   single-use (in-memory replay cache). Quota responses stay readable on the
+   home network; the token itself never travels there.
+
+   **App: LAN URL.** The app can store an optional LAN URL such as
+   `http://192.168.1.20:8741`. It is tried after Tailscale, signs every request
+   with HMAC instead of sending the bearer token in cleartext, and only uses
+   the LAN path when the address is private. Prefer the numeric IP over
+   `<mac>.local`: Pixel mDNS resolution has not been verified on the device.
+
 4. **Install as a login `launchd` agent** (comes back after a restart once you are logged in):
    ```bash
    python3 -m collector install-launchd

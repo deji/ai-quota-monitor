@@ -1,4 +1,5 @@
 """Configuration loader and initializer for AI Quota Monitor."""
+import ipaddress
 import json
 import os
 import re
@@ -18,6 +19,13 @@ TAILSCALE_WAIT_SECONDS = 120
 TAILSCALE_POLL_SECONDS = 2.0
 
 _IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_ROUTE_BINARY = "/sbin/route"
+_IPCONFIG_BINARY = "/usr/sbin/ipconfig"
 _TAILSCALE_BINARIES = (
     "/opt/homebrew/bin/tailscale",
     "/usr/local/bin/tailscale",
@@ -108,12 +116,97 @@ def resolve_listen_host(
         sleeper(min(float(interval_seconds), remaining))
 
 
+def _run_quietly(command: list) -> Optional[str]:
+    """Run a small system command, returning stdout or None. Never raises."""
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _default_route_interface() -> Optional[str]:
+    """Return the interface name holding the default route, or None."""
+    output = _run_quietly([_ROUTE_BINARY, "-n", "get", "default"])
+    if not output:
+        return None
+    for line in output.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "interface":
+            candidate = value.strip()
+            if candidate and all(ch.isalnum() or ch in "._-" for ch in candidate):
+                return candidate
+    return None
+
+
+def _detect_lan_ipv4() -> Optional[str]:
+    """Return the IPv4 bound to the default-route interface, or None.
+
+    launchd's PATH has no Homebrew entries, so both helpers are absolute. This
+    never raises: a missing route, a sleeping Wi-Fi radio, or a timeout all read
+    as "no LAN address right now" and the watcher retries on its next tick.
+    """
+    interface = _default_route_interface()
+    if not interface:
+        return None
+    output = _run_quietly([_IPCONFIG_BINARY, "getifaddr", interface])
+    if not output:
+        return None
+    return _parse_ipv4(output)
+
+
+def _is_rfc1918(ip: str) -> bool:
+    """True only for 10/8, 172.16/12, and 192.168/16 IPv4 addresses."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if address.version != 4:
+        return False
+    return any(address in network for network in _RFC1918_NETWORKS)
+
+
+def resolve_lan_host(
+    value: str,
+    *,
+    lookup: Optional[Callable[[], Optional[str]]] = None,
+) -> Optional[str]:
+    """Resolve the optional home-LAN bind address.
+
+    ``""`` disables the LAN listener, ``auto`` detects the default-route
+    interface's IPv4, and anything else must be an explicit IPv4. Only RFC1918
+    addresses are ever returned, so a public, loopback, or CGNAT result cannot
+    be bound by accident.
+    """
+    spec = (value or "").strip()
+    if not spec:
+        return None
+    if spec == "auto":
+        candidate = (lookup or _detect_lan_ipv4)()
+    else:
+        candidate = spec
+    if not candidate:
+        return None
+    candidate = str(candidate).strip()
+    if not _is_rfc1918(candidate):
+        return None
+    return candidate
+
+
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     """Load configuration from JSON file and merge with environment variable overrides."""
     path = config_path or os.environ.get("AQM_CONFIG_PATH") or DEFAULT_CONFIG_FILE
     cfg: Dict[str, Any] = {
         "host": "127.0.0.1",
         "port": 8741,
+        "lanHost": "",
         "dbPath": DEFAULT_DB_PATH,
         "activeHoursStart": "08:00",
         "activeHoursEnd": "22:00",
@@ -145,6 +238,8 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         cfg["dbPath"] = os.path.expanduser(os.environ["AQM_DB_PATH"])
     if os.environ.get("AQM_HOST"):
         cfg["host"] = os.environ["AQM_HOST"]
+    if "AQM_LAN_HOST" in os.environ:
+        cfg["lanHost"] = os.environ["AQM_LAN_HOST"]
     if os.environ.get("AQM_PORT"):
         try:
             cfg["port"] = int(os.environ["AQM_PORT"])
@@ -259,6 +354,7 @@ def init_config(config_path: Optional[str] = None, force: bool = False) -> Dict[
     new_cfg = {
         "host": "127.0.0.1",
         "port": 8741,
+        "lanHost": "",
         "dbPath": DEFAULT_DB_PATH,
         "activeHoursStart": "08:00",
         "activeHoursEnd": "22:00",

@@ -47,7 +47,7 @@ flowchart LR
         AGY["agy CLI (/usage)"]
         OC["opencode.db + Zen Go API"]
         GROK["~/.grok/auth.json + Grok Billing API"]
-        Collector["Quota Collector Daemon\n(Single-Flight Lock + SQLite History + Pace Engine)"]
+        Collector["Quota Collector Daemon\n(Tailscale primary + optional LAN listener\nSingle-Flight Lock + SQLite History + Pace Engine)"]
         AGY --> Collector
         OC --> Collector
         GROK --> Collector
@@ -68,9 +68,22 @@ flowchart LR
     end
 
     Collector -- "1. Push AES-256-GCM Envelope (nonce, ciphertext, tag)" --> Gist
-    Pixel8Pro -- "2a. Live Refresh / Smart Prime / Active Hours (Tailscale HTTP)" --> Collector
+    Pixel8Pro -- "2a. Live Refresh / Smart Prime / Active Hours (Tailscale HTTP + bearer)" --> Collector
+    Pixel8Pro -- "2a-ii. Home LAN HTTP (HMAC-signed, no bearer)" --> Collector
     Pixel8Pro -- "2b. Fallback Fetch + Local AES-GCM Decrypt" --> Gist
 ```
+
+**Optional home-LAN path.** The collector's primary listener (`host`, normally
+the Tailscale IPv4) keeps accepting `Authorization: Bearer` and HMAC signatures.
+When `lanHost` is set, a second listener binds the same port on an RFC1918
+address (`10/8`, `172.16/12`, `192.168/16` only; `auto` follows the default
+route) and accepts **only** `X-AQM-Signature: t=<unix>,n=<nonce>,s=<hex>` where
+the HMAC-SHA256 key is the bearer token and the message is
+`METHOD\npath\nt\nnonce` (path without the query string). Signatures are
+fresh-window bounded (±120s) and nonce-single-use, so the bearer token never
+travels over cleartext Wi-Fi. A watcher re-resolves the LAN address every 30
+seconds and binds, rebinds, or closes just that listener; the primary listener
+and its Tailscale wait/exit-75 behaviour are unchanged.
 
 ### 3.2 Native Android App Architecture (Clean Architecture + UDF)
 

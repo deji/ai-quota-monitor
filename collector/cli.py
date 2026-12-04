@@ -40,6 +40,12 @@ def main() -> None:
     serve_parser = subparsers.add_parser("serve", help="Run authenticated Tailscale HTTP server daemon")
     serve_parser.add_argument("--host", type=str, default=None, help="Bind host (default: 127.0.0.1 or 'tailscale')")
     serve_parser.add_argument("--port", type=int, default=None, help="Bind port (default: 8741)")
+    serve_parser.add_argument(
+        "--lan-host",
+        type=str,
+        default=None,
+        help="Optional home-LAN address: '' (off), 'auto' (default-route IPv4), or an explicit RFC1918 IPv4",
+    )
     serve_parser.add_argument("--db-path", type=str, default=None, help="Path to SQLite history.db")
     serve_parser.add_argument("--config", type=str, default=None, help="Path to config.json")
 
@@ -162,6 +168,8 @@ def main() -> None:
         storage = QuotaStorage(db_path=db_path)
         target_cfg_path = config_path or DEFAULT_CONFIG_FILE
         bearer_token = (cfg.get("bearerToken") or "").strip()
+        lan_host_spec = args.lan_host if args.lan_host is not None else (cfg.get("lanHost") or "")
+        lan_host_spec = str(lan_host_spec).strip()
         if not bearer_token:
             bearer_token = secrets.token_hex(32)
             cfg["bearerToken"] = bearer_token
@@ -179,8 +187,16 @@ def main() -> None:
             storage=storage,
             config=cfg,
             config_path=target_cfg_path,
+            lan_host_spec=lan_host_spec,
         )
         print(f"Starting Tailscale Quota Daemon on http://{host}:{port}")
+        if lan_host_spec:
+            print(
+                "LAN listener enabled "
+                f"(lanHost={lan_host_spec}; HMAC-signed requests only, never a bearer token)"
+            )
+        else:
+            print("LAN listener disabled (set lanHost or --lan-host to enable it)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
