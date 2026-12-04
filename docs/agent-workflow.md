@@ -127,6 +127,11 @@ GitHub auto-closing keywords (even on merges, and even with
 or committer is bot-shaped; and the UI before-shot receipt when UI evidence is
 enabled.
 
+The repository's own `.githooks/pre-push.d/` checks run on `git push` after the
+kit's range audit and `pre-commit`, receiving git's remote name/URL as arguments
+and the pushed ref lines on stdin, so a commit made with `--no-verify` is still
+gated. The kit never writes there.
+
 Titles and pull requests:
 
 - `scripts/check-title.sh` runs locally and in CI

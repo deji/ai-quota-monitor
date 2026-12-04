@@ -253,6 +253,15 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             pre_commit_d_src = os.path.join(self.repo_root, ".githooks", "pre-commit.d")
             if os.path.isdir(pre_commit_d_src):
                 shutil.copytree(pre_commit_d_src, os.path.join(hooks_dir, "pre-commit.d"))
+            pre_push_d_src = os.path.join(self.repo_root, ".githooks", "pre-push.d")
+            if os.path.isdir(pre_push_d_src):
+                shutil.copytree(pre_push_d_src, os.path.join(hooks_dir, "pre-push.d"))
+            # The d/ scripts call the shared forbidden-name checker through the
+            # repo root, so it must exist in the fixture too.
+            checker_src = os.path.join(self.repo_root, "scripts", "check-repo-forbidden-names.sh")
+            if os.path.isfile(checker_src):
+                os.makedirs(os.path.join(tmpdir, "scripts"), exist_ok=True)
+                shutil.copy2(checker_src, os.path.join(tmpdir, "scripts", "check-repo-forbidden-names.sh"))
             subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=tmpdir, check=True)
 
             # 1. Clean file + synthetic email passes both pre-commit and commit-msg
@@ -279,6 +288,19 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, "Nested sub dir/CONFIG.JSON must be blocked by pre-commit")
             subprocess.run(["git", "reset", "-q", "HEAD"], cwd=tmpdir, check=True)
             os.remove(nested_cfg)
+
+            # 2b. The shared forbidden-name checker is wired into pre-commit.d:
+            # a nested log file is refused at commit time, not just push time.
+            os.makedirs(os.path.join(tmpdir, "logs"), exist_ok=True)
+            log_file = os.path.join(tmpdir, "logs", "run.LOG")
+            with open(log_file, "w", encoding="utf-8") as fh:
+                fh.write("capture\n")
+            subprocess.run(["git", "add", "-f", "logs/run.LOG"], cwd=tmpdir, check=True)
+            res = subprocess.run(["sh", ".githooks/pre-commit"], cwd=tmpdir, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, "logs/run.LOG must be blocked by pre-commit.d/10-repo-hygiene")
+            self.assertIn("forbidden", res.stderr, f"pre-commit should say why logs/run.LOG was refused: {res.stderr}")
+            subprocess.run(["git", "reset", "-q", "HEAD"], cwd=tmpdir, check=True)
+            os.remove(log_file)
 
             # 3. Forbidden binary with spaces & uppercase (Demo Build.APK) is blocked
             apk_file = os.path.join(tmpdir, "Demo Build.APK")
@@ -350,6 +372,85 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(res.returncode, 0, "pre-push must block a pushed commit range containing a secret")
+            subprocess.run(["git", "reset", "--hard", clean_oid], cwd=tmpdir, check=True)
+
+            # 6b. pre-push.d/10-repo-hygiene catches a --no-verify commit that
+            # adds a forbidden name the kit's own pre-push list does not ban.
+            os.makedirs(os.path.join(tmpdir, "nested"), exist_ok=True)
+            push_cfg = os.path.join(tmpdir, "nested", "Config.JSON")
+            with open(push_cfg, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            subprocess.run(["git", "add", "-f", "nested/Config.JSON"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "commit", "--no-verify", "-m", "Bypassed config commit"], cwd=tmpdir, check=True)
+            push_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmpdir, text=True).strip()
+            push_stdin = f"refs/heads/main {push_oid} refs/heads/main {clean_oid}\n"
+            res = subprocess.run(
+                ["sh", ".githooks/pre-push"],
+                cwd=tmpdir,
+                input=push_stdin,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "pre-push must block a pushed --no-verify commit adding nested/Config.JSON")
+            self.assertIn(
+                "10-repo-hygiene",
+                res.stderr,
+                f"pre-push refusal should name the repo-hygiene extension: {res.stderr}",
+            )
+            self.assertIn(
+                "nested/Config.JSON",
+                res.stderr,
+                f"pre-push refusal should name the forbidden path it matched: {res.stderr}",
+            )
+            # A new-branch push (all-zero remote oid) is checked too, and a
+            # branch delete (all-zero local oid) pushes no content.
+            zero = "0" * 40
+            res = subprocess.run(
+                ["sh", ".githooks/pre-push.d/10-repo-hygiene"],
+                cwd=tmpdir,
+                input=f"refs/heads/topic {push_oid} refs/heads/topic {zero}\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "a new-branch push must be checked by pre-push.d")
+            self.assertIn("nested/Config.JSON", res.stderr, res.stderr)
+            res = subprocess.run(
+                ["sh", ".githooks/pre-push.d/10-repo-hygiene"],
+                cwd=tmpdir,
+                input=f"(delete) {zero} refs/heads/topic {push_oid}\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"a branch delete pushes no content: {res.stderr}")
+            # A forbidden file slipped into a merge commit is checked too
+            # (diff-tree needs -c, or merges list no paths at all).
+            subprocess.run(["git", "reset", "-q", "--hard", clean_oid], cwd=tmpdir, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "merge-side"], cwd=tmpdir, check=True)
+            with open(os.path.join(tmpdir, "side.txt"), "w", encoding="utf-8") as fh:
+                fh.write("side\n")
+            subprocess.run(["git", "add", "side.txt"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "Side commit"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "checkout", "-q", "-"], cwd=tmpdir, check=True)
+            with open(os.path.join(tmpdir, "main.txt"), "w", encoding="utf-8") as fh:
+                fh.write("main\n")
+            subprocess.run(["git", "add", "main.txt"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "Main commit"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "merge", "-q", "--no-commit", "--no-ff", "merge-side"], cwd=tmpdir, check=True)
+            os.makedirs(os.path.join(tmpdir, "nested"), exist_ok=True)
+            with open(os.path.join(tmpdir, "nested", "config.yml"), "w", encoding="utf-8") as fh:
+                fh.write("x: 1\n")
+            subprocess.run(["git", "add", "-f", "nested/config.yml"], cwd=tmpdir, check=True)
+            subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "Merge with a config"], cwd=tmpdir, check=True)
+            merge_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmpdir, text=True).strip()
+            res = subprocess.run(
+                ["sh", ".githooks/pre-push.d/10-repo-hygiene"],
+                cwd=tmpdir,
+                input=f"refs/heads/main {merge_oid} refs/heads/main {clean_oid}\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "pre-push.d must check paths added in a merge commit")
+            self.assertIn("nested/config.yml", res.stderr, res.stderr)
             subprocess.run(["git", "reset", "--hard", clean_oid], cwd=tmpdir, check=True)
 
             # 6. When AQM_REQUIRE_ISSUE_REF=1 (or origin is set), commit-msg blocks messages without #<issue-number>
@@ -458,6 +559,9 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             "scripts/agent-commit.sh",
             "scripts/check-title.sh",
             "scripts/test-workflow.sh",
+            "scripts/check-repo-forbidden-names.sh",
+            ".githooks/pre-commit.d/10-repo-hygiene",
+            ".githooks/pre-push.d/10-repo-hygiene",
         ):
             script_path = os.path.join(self.repo_root, rel_script)
             self.assertTrue(os.access(script_path, os.X_OK), f"{rel_script} must be executable")

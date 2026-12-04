@@ -21,7 +21,7 @@ A high-craft, **100% native Android application** (Kotlin + Jetpack Compose, Mat
   - **Offline-Mac Fallback (AES-256-GCM Gist Relay)**: Every collection cycle encrypts the normalized v1 snapshot with a 256-bit key (`AES-256-GCM`, 12-byte random nonce, 16-byte authentication tag) and publishes `quota_snapshot.enc.json` to GitHub Gist, readable via a **Direct Raw Gist URL** (`gist.githubusercontent.com/...`) or authenticated GitHub API (`api.github.com/gists/{id}`).
 - **Hardened Security & Public-Repo Hygiene**:
   - Android secrets (`tailscale_token`, `gist_key`, `github_token`) are encrypted at rest via `AndroidKeyStore` (`KeystoreSecretStore`, fail-closed) with `android:allowBackup="false"`.
-  - Agent-workflow-kit Git hooks ([`.githooks/pre-commit`](.githooks/pre-commit), [`.githooks/commit-msg`](.githooks/commit-msg), [`.githooks/pre-push`](.githooks/pre-push), configured by [`.agent-workflow.conf`](.agent-workflow.conf)), repo checks in [`.githooks/pre-commit.d/`](.githooks/pre-commit.d/), and automated repo hygiene tests ([`collector/tests/test_repo_hygiene.py`](collector/tests/test_repo_hygiene.py)) block tokens, PEM private keys, nested config/secret files, APK/keystore binaries, oversized files (`> 5 MB`), unresolved merge conflict markers, non-synthetic emails, and `/Users/<username>` or `/home/<username>` paths from ever entering commits, commit messages, or pushes.
+  - Agent-workflow-kit Git hooks ([`.githooks/pre-commit`](.githooks/pre-commit), [`.githooks/commit-msg`](.githooks/commit-msg), [`.githooks/pre-push`](.githooks/pre-push), configured by [`.agent-workflow.conf`](.agent-workflow.conf)), repo checks in [`.githooks/pre-commit.d/`](.githooks/pre-commit.d/) and [`.githooks/pre-push.d/`](.githooks/pre-push.d/) (shared [forbidden-name checker](scripts/check-repo-forbidden-names.sh)), and automated repo hygiene tests ([`collector/tests/test_repo_hygiene.py`](collector/tests/test_repo_hygiene.py)) block tokens, PEM private keys, nested config/secret files, APK/keystore binaries, oversized files (`> 5 MB`), unresolved merge conflict markers, non-synthetic emails, and `/Users/<username>` or `/home/<username>` paths from ever entering commits, commit messages, or pushes — including commits made with `--no-verify`.
 
 ---
 
@@ -176,7 +176,7 @@ To verify the adaptive launcher icon in both modes on a local emulator, swipe up
 
 ### 5. GitHub Issue-First Workflow, Agent Attribution & 3-Gate `grok-4.7` Reviews (`scripts/gh-issue-workflow.sh` & `scripts/review-plan-and-code.sh`)
 
-All bugs and features follow the mandatory **GitHub Issue-First Workflow** (agent-workflow-kit 1.9.0, configured by `.agent-workflow.conf`; reference: [`docs/agent-workflow.md`](docs/agent-workflow.md)) where the issue is created first and all five stages (`[PLAN]`, `[IMPLEMENTATION]`, `[TESTING]`, `[REVIEW]`, `[LESSONS]`) are recorded as attributed comments on the issue. Stage 0 triage uses the global `issue-triage` skill with [`scripts/gh-triage.py`](scripts/gh-triage.py):
+All bugs and features follow the mandatory **GitHub Issue-First Workflow** (agent-workflow-kit 1.10.0, configured by `.agent-workflow.conf`; reference: [`docs/agent-workflow.md`](docs/agent-workflow.md)) where the issue is created first and all five stages (`[PLAN]`, `[IMPLEMENTATION]`, `[TESTING]`, `[REVIEW]`, `[LESSONS]`) are recorded as attributed comments on the issue. Stage 0 triage uses the global `issue-triage` skill with [`scripts/gh-triage.py`](scripts/gh-triage.py):
 
 ```bash
 # 1. Create a GitHub Issue first (scrubbed for secret/PII hygiene)
