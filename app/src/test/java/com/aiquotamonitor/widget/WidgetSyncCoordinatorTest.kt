@@ -158,6 +158,32 @@ class WidgetSyncCoordinatorTest {
     }
 
     @Test
+    fun lanOnlySettingsAreConfiguredAndRefreshThroughTheSharedSelector() = runTest {
+        val lanOnly = SyncSettings(
+            lanUrl = "http://192.168.1.20:8741",
+            tailscaleToken = "synthetic_token"
+        )
+        assertTrue("A LAN-only setup must count as configured", lanOnly.hasUsableTransport)
+
+        var refreshCalls = 0
+        val coordinator = WidgetSyncCoordinator(
+            settingsProvider = { lanOnly },
+            refresh = {
+                refreshCalls += 1
+                WidgetSyncCoordinator.evaluateRefreshOutcome(
+                    result = Result.success(SeedData.createSeedSnapshot()),
+                    connectionState = ConnectionState.LAN_LIVE,
+                    syncError = null
+                )
+            },
+            updateAllWidgets = {}
+        )
+
+        assertEquals(WidgetSyncResult.Success, coordinator.sync())
+        assertEquals(1, refreshCalls)
+    }
+
+    @Test
     fun transientFailuresRespectBoundedRetryAttempts() {
         assertTrue(
             "First transient failure should retry",
@@ -225,6 +251,13 @@ class WidgetSyncCoordinatorTest {
             syncError = null
         )
         assertTrue("TAILSCALE_LIVE must succeed", liveResult.isSuccess)
+
+        val lanResult = WidgetSyncCoordinator.evaluateRefreshOutcome(
+            result = Result.success(snapshot),
+            connectionState = ConnectionState.LAN_LIVE,
+            syncError = null
+        )
+        assertTrue("LAN_LIVE must be treated as a live success like TAILSCALE_LIVE", lanResult.isSuccess)
 
         val relayResult = WidgetSyncCoordinator.evaluateRefreshOutcome(
             result = Result.success(snapshot),

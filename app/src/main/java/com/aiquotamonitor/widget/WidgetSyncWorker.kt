@@ -136,6 +136,7 @@ class WidgetSyncCoordinator(
             if (result.isFailure) return result
             return when (connectionState) {
                 ConnectionState.TAILSCALE_LIVE,
+                ConnectionState.LAN_LIVE,
                 ConnectionState.CLOUD_RELAY_SYNCED,
                 ConnectionState.SYNCING -> result
                 ConnectionState.OFFLINE,
