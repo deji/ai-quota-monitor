@@ -8,10 +8,14 @@ import sys
 from collector.config import (
     DEFAULT_CONFIG_FILE,
     TAILSCALE_WAIT_SECONDS,
+    add_trusted_network,
+    build_trusted_network_entry,
+    detect_network,
     init_config,
     load_config,
     resolve_listen_host,
     save_config,
+    trusted_network_entries,
 )
 from collector.launchd_agent import display_path, install_launch_agent
 from collector.crypto_relay import encrypt_snapshot, publish_to_gist
@@ -70,6 +74,20 @@ def main() -> None:
         help="Write the plist without bootstrapping launchd",
     )
 
+    # 6. lan-trust
+    lan_trust_parser = subparsers.add_parser(
+        "lan-trust",
+        help="Print or add the current network to lanTrustedNetworks",
+    )
+    lan_trust_parser.add_argument("--name", type=str, default=None, help="Label for the trusted network")
+    lan_trust_parser.add_argument(
+        "--no-gateway-mac",
+        action="store_true",
+        help="Match by subnet only (skip the gateway MAC check)",
+    )
+    lan_trust_parser.add_argument("--write", action="store_true", help="Append the entry to config.json")
+    lan_trust_parser.add_argument("--config", type=str, default=None, help="Path to config.json")
+
     args = parser.parse_args()
 
     if args.command == "init-config":
@@ -110,6 +128,46 @@ def main() -> None:
             "Healthchecks pings stay off until healthchecksPingUrl is set in "
             "~/.config/ai-quota-monitor/config.json."
         )
+        return
+
+    if args.command == "lan-trust":
+        fingerprint = detect_network()
+        if fingerprint is None:
+            print(
+                "Could not detect the current network (no default route or IPv4).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        try:
+            entry = build_trusted_network_entry(
+                fingerprint,
+                args.name,
+                include_gateway_mac=not args.no_gateway_mac,
+            )
+        except ValueError:
+            print(
+                "Refusing to trust a non-RFC1918 network. Only 10/8, 172.16/12, "
+                "and 192.168/16 subnets can be added.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        print(json.dumps(entry, indent=2))
+        if not entry.get("gatewayMac") and not args.no_gateway_mac:
+            print(
+                "No gateway MAC detected; this entry matches by subnet only.",
+                file=sys.stderr,
+            )
+        if args.write:
+            path = args.config or os.environ.get("AQM_CONFIG_PATH") or DEFAULT_CONFIG_FILE
+            cfg = load_config(path)
+            added = add_trusted_network(cfg, entry)
+            if added:
+                save_config(cfg, path)
+                print(f"Added trusted network '{entry['name']}' to {display_path(path)}")
+            else:
+                print(
+                    f"Trusted network '{entry['name']}' is already configured; config unchanged."
+                )
         return
 
     config_path = getattr(args, "config", None)
@@ -188,12 +246,20 @@ def main() -> None:
             config=cfg,
             config_path=target_cfg_path,
             lan_host_spec=lan_host_spec,
+            lan_trusted_networks=trusted_network_entries(cfg),
         )
         print(f"Starting Tailscale Quota Daemon on http://{host}:{port}")
-        if lan_host_spec:
+        if lan_host_spec and not trusted_network_entries(cfg):
+            print(
+                "LAN listener disabled: lanHost is set but lanTrustedNetworks is empty. "
+                "Add this network with: python3 -m collector lan-trust --write",
+                file=sys.stderr,
+            )
+        elif lan_host_spec:
             print(
                 "LAN listener enabled "
-                f"(lanHost={lan_host_spec}; HMAC-signed requests only, never a bearer token)"
+                f"(lanHost={lan_host_spec}; trusted networks={len(trusted_network_entries(cfg))}; "
+                "HMAC-signed requests only, never a bearer token)"
             )
         else:
             print("LAN listener disabled (set lanHost or --lan-host to enable it)")

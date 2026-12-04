@@ -60,6 +60,38 @@ class PrivateAddressDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
         address.isSiteLocalAddress || address.isLinkLocalAddress || address.isLoopbackAddress
 }
 
+/** Suffixes that only make sense on a home network: mDNS or the router's own DNS. */
+private val LOCAL_COLLECTOR_SUFFIXES = listOf(".local", ".home.arpa", ".home", ".lan")
+
+/**
+ * True for a router-DNS or mDNS name such as `mac-mini.local`,
+ * `mac-mini.home.arpa`, `collector.home`, or `collector.lan`. The suffix must be
+ * the final label(s) and at least one non-empty label must precede it, so
+ * `evil.homeexample.com` and a bare `.lan` are not local names.
+ */
+internal fun isLocalCollectorName(host: String): Boolean {
+    val lowerHost = host.lowercase()
+    return LOCAL_COLLECTOR_SUFFIXES.any { suffix ->
+        lowerHost.endsWith(suffix) && lowerHost.length > suffix.length
+    }
+}
+
+/**
+ * Keeps Tailscale/MagicDNS resolution intact while forcing every local name
+ * (`.local`, `.home.arpa`, `.home`, `.lan`) through [PrivateAddressDns].
+ *
+ * Applied to both the bearer and signed clients so a local name typed into the
+ * Tailscale URL field cannot resolve to a public address either.
+ */
+class LocalNameGuardedDns(
+    private val delegate: Dns = Dns.SYSTEM,
+    private val privateDns: Dns = PrivateAddressDns(delegate)
+) : Dns {
+
+    override fun lookup(hostname: String): List<InetAddress> =
+        if (isLocalCollectorName(hostname)) privateDns.lookup(hostname) else delegate.lookup(hostname)
+}
+
 open class TailscaleApiClient(
     private val bearerClient: OkHttpClient = defaultBearerClient(),
     private val lanClient: OkHttpClient = defaultLanClient(),
@@ -80,7 +112,7 @@ open class TailscaleApiClient(
             val host = uri.host ?: throw IOException("Missing host in URL: $baseUrl")
             if (!isPrivateOrTailscaleHost(host)) {
                 throw IOException(
-                    "Cleartext HTTP is strictly forbidden for public host '$host'. Use HTTPS or a private Tailscale/LAN host (100.64.0.0/10, 127.0.0.1, localhost, 10.x, 192.168.x, 172.16-31.x, *.local, *.ts.net)."
+                    "Cleartext HTTP is strictly forbidden for public host '$host'. Use HTTPS or a private Tailscale/LAN host (100.64.0.0/10, 127.0.0.1, localhost, 10.x, 192.168.x, 172.16-31.x, *.local, *.home.arpa, *.home, *.lan, *.ts.net)."
                 )
             }
         }
@@ -94,8 +126,9 @@ open class TailscaleApiClient(
         if (lowerHost == "::1" || lowerHost == "[::1]") {
             return true
         }
-        // mDNS / Bonjour name such as "mac-mini.local" (non-empty label before ".local").
-        if (lowerHost.endsWith(".local") && lowerHost.length > ".local".length) {
+        // mDNS / Bonjour or router-DNS name such as "mac-mini.local" or
+        // "mac-mini.home.arpa" (non-empty label before the suffix).
+        if (isLocalCollectorName(lowerHost)) {
             return true
         }
         val parts = lowerHost.split(".")
@@ -261,13 +294,16 @@ open class TailscaleApiClient(
             .connectTimeout(CollectorTimeouts.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(CollectorTimeouts.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(CollectorTimeouts.WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            // A local name can be typed into the Tailscale URL field too, so both
+            // clients refuse a public resolution for local names.
+            .dns(LocalNameGuardedDns(Dns.SYSTEM))
             .build()
 
         fun defaultLanClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(CollectorTimeouts.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(CollectorTimeouts.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(CollectorTimeouts.WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .dns(PrivateAddressDns(Dns.SYSTEM))
+            .dns(LocalNameGuardedDns(Dns.SYSTEM))
             .build()
     }
 }

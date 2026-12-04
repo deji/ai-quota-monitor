@@ -1,5 +1,6 @@
 package com.aiquotamonitor.data
 
+import com.aiquotamonitor.data.remote.LocalNameGuardedDns
 import com.aiquotamonitor.data.remote.PrivateAddressDns
 import com.aiquotamonitor.data.remote.TailscaleApiClient
 import java.io.IOException
@@ -38,6 +39,12 @@ class TailscaleApiClientTest {
             "http://172.31.255.255:8080",
             "http://mac-mini.local:8741",
             "http://MAC-MINI.LOCAL:8741",
+            "http://mac-mini.home.arpa:8741",
+            "http://MAC-MINI.HOME.ARPA:8741",
+            "http://collector.home:8741",
+            "http://Collector.Home:8741",
+            "http://collector.lan:8741",
+            "http://COLLECTOR.LAN:8741",
             "https://api.github.com",
             "https://example.com:8080"
         )
@@ -60,6 +67,12 @@ class TailscaleApiClientTest {
             "http://172.32.0.1:8080",  // Outside RFC1918 172.16.0.0/12
             "http://public.service.org",
             "http://mac-mini.local.evil.example.com", // `.local` must be the final label
+            "http://evil.homeexample.com", // `home` must be a suffix, not a label prefix
+            "http://collector.home.example.com", // `.home` must be the final label
+            "http://collector.lan.example.com", // `.lan` must be the final label
+            "http://home.arpa", // needs a non-empty label before the suffix
+            "http://.home.arpa",
+            "http://.lan",
             "http://local:8741"
         )
 
@@ -120,5 +133,40 @@ class TailscaleApiClientTest {
         } catch (_: UnknownHostException) {
             // Expected
         }
+    }
+
+    // ---- Local-name DNS guard: router-DNS names get the same private-only treatment ----
+
+    @Test
+    fun localNameGuardAppliesPrivateDnsToEveryLocalSuffix() {
+        for (host in listOf("mac-mini.home.arpa", "collector.home", "collector.lan", "mac-mini.local")) {
+            val dns = LocalNameGuardedDns(dnsReturning(address(8, 8, 8, 8)))
+
+            try {
+                dns.lookup(host)
+                fail("A public resolution for '$host' must be refused")
+            } catch (_: UnknownHostException) {
+                // Expected
+            }
+        }
+    }
+
+    @Test
+    fun localNameGuardAllowsPrivateResolution() {
+        val dns = LocalNameGuardedDns(dnsReturning(address(192, 168, 1, 20)))
+
+        assertEquals(1, dns.lookup("mac-mini.home.arpa").size)
+        assertEquals(1, dns.lookup("collector.home").size)
+        assertEquals(1, dns.lookup("collector.lan").size)
+        assertEquals(1, dns.lookup("mac-mini.local").size)
+    }
+
+    @Test
+    fun localNameGuardDelegatesNonLocalNamesSoTailscaleMagicDnsStillWorks() {
+        // 100.64/10 is Tailscale CGNAT, not site-local, so it must be delegated untouched.
+        val tailscale = address(100, 101, 102, 103)
+        val dns = LocalNameGuardedDns(dnsReturning(tailscale))
+
+        assertEquals(listOf(tailscale), dns.lookup("device.magic-dns.ts.net"))
     }
 }

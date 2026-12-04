@@ -12,7 +12,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional
 
-from collector.config import resolve_lan_host, save_config
+from collector.config import (
+    NetworkFingerprint,
+    detect_network,
+    resolve_trusted_lan_host,
+    save_config,
+    trusted_network_entries,
+)
 from collector.crypto_relay import encrypt_snapshot, publish_to_gist
 from collector.healthchecks import ping_healthchecks, prepare_healthchecks_url
 from collector.providers import collect_all_quotas
@@ -383,6 +389,8 @@ class QuotaHTTPServer:
         lan_host_spec: str = "",
         lan_lookup: Optional[Callable[[], Optional[str]]] = None,
         lan_poll_seconds: float = 30.0,
+        lan_trusted_networks: Any = None,
+        lan_detect: Optional[Callable[[], Optional[NetworkFingerprint]]] = None,
     ):
         self.host = host
         self.port = port
@@ -396,7 +404,17 @@ class QuotaHTTPServer:
         self._health_thread: Optional[threading.Thread] = None
 
         self._lan_host_spec = str(lan_host_spec or "").strip()
+        # `lan_lookup` is a hermetic test seam that returns an address directly and
+        # bypasses trust. Production always goes through `lanTrustedNetworks`.
         self._lan_lookup = lan_lookup
+        if lan_trusted_networks is None:
+            self._lan_trusted_networks = trusted_network_entries(self.config)
+        else:
+            self._lan_trusted_networks = trusted_network_entries(
+                {"lanTrustedNetworks": lan_trusted_networks}
+            )
+        self._lan_detect = lan_detect or detect_network
+        self._lan_trust_warned = False
         try:
             self._lan_poll_seconds = max(0.05, float(lan_poll_seconds))
         except (TypeError, ValueError):
@@ -454,20 +472,46 @@ class QuotaHTTPServer:
     def _lan_bind_port(self) -> int:
         return self.port
 
+    def _lan_bind_address(self, addr: str) -> str:
+        """Address to actually bind for a trusted LAN address.
+
+        Separate from the resolved address so tests can exercise trust gating
+        hermetically on loopback without weakening the RFC1918 filter.
+        """
+        return addr
+
     def _lan_resolve(self) -> Optional[str]:
         if self._lan_lookup is not None:
             return self._lan_lookup()
-        return resolve_lan_host(self._lan_host_spec)
+        return resolve_trusted_lan_host(
+            self._lan_host_spec,
+            self._lan_trusted_networks,
+            detect=self._lan_detect,
+        )
+
+    def _warn_untrusted_once(self) -> None:
+        if self._lan_trust_warned:
+            return
+        self._lan_trust_warned = True
+        logger.warning(
+            "LAN listener disabled: lanHost is set but lanTrustedNetworks is empty. "
+            "Add this network with: python3 -m collector lan-trust --write"
+        )
 
     def _lan_tick(self) -> None:
         """Resolve, then bind/rebind/close the LAN listener. Never raises."""
         if not self._lan_host_spec:
             return
-        try:
-            resolved = self._lan_resolve()
-        except Exception as exc:  # noqa: BLE001 - a lookup must not kill the watcher
-            logger.warning("LAN address lookup failed: %s", type(exc).__name__)
+        if self._lan_lookup is None and not self._lan_trusted_networks:
+            # Fail closed: an unconfigured trust list must never expose the LAN.
+            self._warn_untrusted_once()
             resolved = None
+        else:
+            try:
+                resolved = self._lan_resolve()
+            except Exception as exc:  # noqa: BLE001 - a lookup must not kill the watcher
+                logger.warning("LAN address lookup failed: %s", type(exc).__name__)
+                resolved = None
         addr = str(resolved).strip() if resolved else None
         with self._lan_lock:
             current = self._lan_address
@@ -480,8 +524,9 @@ class QuotaHTTPServer:
         if self._lan_should_skip(addr):
             logger.warning("LAN listener skipped: address matches the primary bind host")
             return
+        bind_addr = self._lan_bind_address(addr)
         try:
-            lan_server = ThreadingHTTPServer((addr, self._lan_bind_port()), self.lan_handler_cls)
+            lan_server = ThreadingHTTPServer((bind_addr, self._lan_bind_port()), self.lan_handler_cls)
         except OSError as exc:
             logger.warning("LAN listener bind failed: %s", type(exc).__name__)
             return

@@ -165,7 +165,7 @@ fun ConnectionSettingsForm(
                 placeholder = { Text("http://192.168.1.20:8741") },
                 supportingText = {
                     Text(
-                        text = "Used when Tailscale is off on the home Wi-Fi. Requests are HMAC-signed.",
+                        text = "IP address recommended; .local / .home.arpa names also accepted. Requests are HMAC-signed.",
                         fontSize = 11.sp
                     )
                 },

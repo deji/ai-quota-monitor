@@ -1,4 +1,5 @@
 """Tests for the optional home-LAN listener and its HMAC request signing."""
+import io
 import json
 import os
 import secrets
@@ -8,9 +9,22 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
 
-from collector.config import _detect_lan_ipv4, load_config, resolve_lan_host
+from collector.config import (
+    NetworkFingerprint,
+    _detect_lan_ipv4,
+    add_trusted_network,
+    build_trusted_network_entry,
+    detect_network,
+    is_trusted,
+    load_config,
+    normalise_mac,
+    resolve_lan_host,
+    resolve_trusted_lan_host,
+    trusted_network_entries,
+)
 from collector.server import (
     QuotaHTTPServer,
     RequestSignatureVerifier,
@@ -25,11 +39,37 @@ CONTRACT_NONCE = "00112233445566778899aabbccddeeff"
 CONTRACT_HEX = "cdf107c8de97ba1ded8fa4808491e004f4f40991c84463876f6fa293eae1aa38"
 SNAPSHOT = {"schemaVersion": 1, "providers": {}}
 
+# Synthetic, locally-administered MAC (not a real device) and RFC1918 fixtures.
+GATEWAY_MAC = "02:00:00:00:00:01"
+HOME = {"name": "home", "subnet": "192.168.1.0/24", "gatewayMac": GATEWAY_MAC}
+OFFICE = {"name": "office", "subnet": "10.0.0.0/24"}
+
+
+def fingerprint(
+    ipv4="192.168.1.20",
+    prefix=24,
+    gateway_ip="192.168.1.1",
+    gateway_mac=GATEWAY_MAC,
+    iface="en0",
+):
+    return NetworkFingerprint(
+        iface=iface,
+        ipv4=ipv4,
+        prefix=prefix,
+        gateway_ip=gateway_ip,
+        gateway_mac=gateway_mac,
+    )
+
 
 def _header(t, nonce, *, token=TOKEN, method="GET", path="/v1/quota", signature=None):
     if signature is None:
         signature = compute_request_signature(token, method, path, t, nonce)
     return f"t={t},n={nonce},s={signature}"
+
+
+def _read_text(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.read()
 
 
 class TestResolveLanHost(unittest.TestCase):
@@ -83,6 +123,202 @@ class TestResolveLanHost(unittest.TestCase):
                 load_config(os.path.join(os.sep, "nonexistent-aqm.json"))["lanHost"],
                 "192.168.1.20",
             )
+
+
+class TestMacNormalisation(unittest.TestCase):
+    def test_pads_and_lower_cases_macos_style_output(self):
+        self.assertEqual(normalise_mac("2:0:0:0:0:1"), GATEWAY_MAC)
+        self.assertEqual(normalise_mac("02:00:00:00:00:01"), GATEWAY_MAC)
+        self.assertEqual(normalise_mac("  2:0:0:0:0:1  "), GATEWAY_MAC)
+        self.assertEqual(normalise_mac("0A:0B:0C:0D:0E:0F"), "0a:0b:0c:0d:0e:0f")
+
+    def test_rejects_incomplete_and_malformed_values(self):
+        for value in ("(incomplete)", "", "   ", None, "2:0:0:0:0", "2:0:0:0:0:1:1", "zz:00:00:00:00:01"):
+            self.assertIsNone(normalise_mac(value), msg=f"{value!r} must not normalise")
+
+
+class TestIsTrusted(unittest.TestCase):
+    def test_subnet_match_returns_the_entry_name(self):
+        self.assertEqual(is_trusted(fingerprint(), [HOME]), "home")
+        self.assertEqual(is_trusted(fingerprint(ipv4="10.0.0.9"), [HOME, OFFICE]), "office")
+
+    def test_subnet_mismatch_is_not_trusted(self):
+        self.assertIsNone(is_trusted(fingerprint(ipv4="192.168.2.20"), [HOME]))
+
+    def test_gateway_mac_match_mismatch_and_absent(self):
+        self.assertEqual(is_trusted(fingerprint(), [HOME]), "home")
+        self.assertIsNone(is_trusted(fingerprint(gateway_mac="02:00:00:00:00:02"), [HOME]))
+        self.assertIsNone(is_trusted(fingerprint(gateway_mac=None), [HOME]))
+        subnet_only = {"name": "home", "subnet": "192.168.1.0/24"}
+        self.assertEqual(is_trusted(fingerprint(gateway_mac=None), [subnet_only]), "home")
+
+    def test_padded_and_unpadded_macs_are_equivalent(self):
+        entry = {"name": "home", "subnet": "192.168.1.0/24", "gatewayMac": "2:0:0:0:0:1"}
+        self.assertEqual(is_trusted(fingerprint(gateway_mac=GATEWAY_MAC), [entry]), "home")
+
+    def test_empty_and_missing_trust_lists_fail_closed(self):
+        self.assertIsNone(is_trusted(fingerprint(), []))
+        self.assertIsNone(is_trusted(fingerprint(), None))
+        self.assertIsNone(is_trusted(fingerprint(), {}))
+        self.assertIsNone(is_trusted(None, [HOME]))
+
+    def test_public_or_wildcard_subnets_are_ignored(self):
+        for subnet in ("0.0.0.0/0", "8.8.8.0/24", "100.64.0.0/10", "not-a-subnet"):
+            entry = {"name": "unsafe", "subnet": subnet}
+            self.assertIsNone(
+                is_trusted(fingerprint(ipv4="8.8.8.8", prefix=32), [entry]),
+                msg=f"{subnet} must never be trusted",
+            )
+            self.assertIsNone(is_trusted(fingerprint(), [entry]))
+
+    def test_invalid_gateway_mac_in_config_fails_closed(self):
+        entry = {"name": "home", "subnet": "192.168.1.0/24", "gatewayMac": "(incomplete)"}
+        self.assertIsNone(is_trusted(fingerprint(), [entry]))
+
+
+class TestDetectNetwork(unittest.TestCase):
+    ROUTE = (
+        "   route to: default\n"
+        "destination: default\n"
+        "       mask: default\n"
+        "    gateway: 192.168.1.1\n"
+        "  interface: en0\n"
+        "      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>\n"
+    )
+
+    def runner(self, overrides=None):
+        responses = {
+            ("/sbin/route", "-n", "get", "default"): self.ROUTE,
+            ("/usr/sbin/ipconfig", "getifaddr", "en0"): "192.168.1.20\n",
+            ("/usr/sbin/ipconfig", "getoption", "en0", "subnet_mask"): "255.255.255.0\n",
+            ("/usr/sbin/arp", "-n", "192.168.1.1"): (
+                "? (192.168.1.1) at 2:0:0:0:0:1 on en0 ifscope [ethernet]\n"
+            ),
+        }
+        responses.update(overrides or {})
+        return lambda command: responses.get(tuple(command))
+
+    def test_detects_interface_address_prefix_gateway_and_mac(self):
+        self.assertEqual(
+            detect_network(self.runner()),
+            NetworkFingerprint(
+                iface="en0",
+                ipv4="192.168.1.20",
+                prefix=24,
+                gateway_ip="192.168.1.1",
+                gateway_mac=GATEWAY_MAC,
+            ),
+        )
+
+    def test_missing_subnet_mask_falls_back_to_24(self):
+        run = self.runner({("/usr/sbin/ipconfig", "getoption", "en0", "subnet_mask"): None})
+        self.assertEqual(detect_network(run).prefix, 24)
+
+    def test_non_standard_subnet_mask_is_honoured(self):
+        run = self.runner({("/usr/sbin/ipconfig", "getoption", "en0", "subnet_mask"): "255.255.0.0\n"})
+        self.assertEqual(detect_network(run).prefix, 16)
+
+    def test_incomplete_arp_leaves_the_gateway_mac_none(self):
+        run = self.runner(
+            {("/usr/sbin/arp", "-n", "192.168.1.1"): "? (192.168.1.1) at (incomplete) on en0 [ethernet]\n"}
+        )
+        detected = detect_network(run)
+        self.assertEqual(detected.ipv4, "192.168.1.20")
+        self.assertIsNone(detected.gateway_mac)
+
+    def test_no_default_route_or_address_is_none(self):
+        self.assertIsNone(detect_network(lambda command: None))
+
+    def test_detection_never_raises(self):
+        def boom(command):
+            raise OSError("boom")
+
+        self.assertIsNone(detect_network(boom))
+
+
+class TestResolveTrustedLanHost(unittest.TestCase):
+    def test_auto_binds_only_inside_a_trusted_subnet(self):
+        self.assertEqual(
+            resolve_trusted_lan_host("auto", [HOME], detect=lambda: fingerprint()),
+            "192.168.1.20",
+        )
+        self.assertIsNone(
+            resolve_trusted_lan_host(
+                "auto", [HOME], detect=lambda: fingerprint(ipv4="192.168.2.20")
+            )
+        )
+
+    def test_empty_trust_list_never_binds(self):
+        self.assertIsNone(resolve_trusted_lan_host("auto", [], detect=lambda: fingerprint()))
+        self.assertIsNone(resolve_trusted_lan_host("auto", None, detect=lambda: fingerprint()))
+
+    def test_explicit_ipv4_is_subject_to_the_same_trust_check(self):
+        self.assertEqual(
+            resolve_trusted_lan_host("192.168.1.50", [HOME], detect=lambda: fingerprint()),
+            "192.168.1.50",
+        )
+        self.assertIsNone(
+            resolve_trusted_lan_host("192.168.1.50", [OFFICE], detect=lambda: fingerprint())
+        )
+        self.assertIsNone(
+            resolve_trusted_lan_host("10.0.0.5", [HOME], detect=lambda: fingerprint())
+        )
+        self.assertIsNone(
+            resolve_trusted_lan_host("8.8.8.8", [{"name": "any", "subnet": "0.0.0.0/0"}], detect=lambda: fingerprint())
+        )
+
+    def test_gateway_mac_mismatch_and_missing_detection_fail_closed(self):
+        self.assertIsNone(
+            resolve_trusted_lan_host(
+                "auto", [HOME], detect=lambda: fingerprint(gateway_mac="02:00:00:00:00:02")
+            )
+        )
+        self.assertIsNone(resolve_trusted_lan_host("auto", [HOME], detect=lambda: None))
+
+    def test_detection_exceptions_fail_closed(self):
+        def boom():
+            raise RuntimeError("boom")
+
+        self.assertIsNone(resolve_trusted_lan_host("auto", [HOME], detect=boom))
+
+    def test_empty_lan_host_stays_disabled(self):
+        self.assertIsNone(resolve_trusted_lan_host("", [HOME], detect=lambda: fingerprint()))
+
+
+class TestTrustedNetworkConfig(unittest.TestCase):
+    def test_default_is_an_empty_list(self):
+        self.assertEqual(
+            load_config(os.path.join(os.sep, "nonexistent-aqm-trust.json"))["lanTrustedNetworks"],
+            [],
+        )
+
+    def test_build_entry_refuses_public_networks(self):
+        with self.assertRaises(ValueError):
+            build_trusted_network_entry(fingerprint(ipv4="8.8.8.8", prefix=32))
+
+    def test_build_entry_uses_the_actual_network_and_name(self):
+        entry = build_trusted_network_entry(fingerprint(ipv4="192.168.1.20"), "home")
+        self.assertEqual(entry, {"name": "home", "subnet": "192.168.1.0/24", "gatewayMac": GATEWAY_MAC})
+        self.assertEqual(
+            build_trusted_network_entry(fingerprint(), include_gateway_mac=False),
+            {"name": "en0 network", "subnet": "192.168.1.0/24"},
+        )
+
+    def test_add_trusted_network_dedupes_by_subnet_and_mac(self):
+        cfg = {"lanTrustedNetworks": []}
+        entry = build_trusted_network_entry(fingerprint(), "home")
+        self.assertTrue(add_trusted_network(cfg, entry))
+        self.assertFalse(add_trusted_network(cfg, dict(entry)))
+        self.assertEqual(cfg["lanTrustedNetworks"], [entry])
+
+        other_router = dict(entry, gatewayMac="02:00:00:00:00:02")
+        self.assertTrue(add_trusted_network(cfg, other_router))
+        self.assertEqual(len(cfg["lanTrustedNetworks"]), 2)
+
+    def test_trusted_network_entries_tolerates_malformed_config(self):
+        self.assertEqual(trusted_network_entries({}), [])
+        self.assertEqual(trusted_network_entries({"lanTrustedNetworks": "nope"}), [])
+        self.assertEqual(trusted_network_entries({"lanTrustedNetworks": [HOME]}), [HOME])
 
 
 class TestRequestSignature(unittest.TestCase):
@@ -162,10 +398,11 @@ class TestRequestSignature(unittest.TestCase):
 
 
 class _LoopbackLanServer(QuotaHTTPServer):
-    """Test seam: the RFC1918 filter lives in resolve_lan_host, not the server.
+    """Test seam: `lan_lookup` injects an address directly, bypassing trust.
 
     A loopback address is injected so the listener can be exercised hermetically,
-    and port 0 keeps it off the primary listener's port.
+    and port 0 keeps it off the primary listener's port. Trust gating itself is
+    covered by TestTrustGatedWatcher, which goes through the real resolver.
     """
 
     def _lan_should_skip(self, addr):
@@ -389,6 +626,199 @@ class TestLanWatcher(_ListenerTestCase):
         while server.lan_address is None and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(server.lan_address, "127.0.0.1")
+
+
+class _LoopbackBindTrustedServer(QuotaHTTPServer):
+    """Trust-gated watcher on loopback: the resolved address stays RFC1918.
+
+    `_lan_bind_address` swizzles only the socket address so trust transitions can
+    be exercised without owning 192.168.1.20; `lan_address` still reports the
+    trusted address the collector would really bind.
+    """
+
+    def _lan_should_skip(self, addr):
+        return False
+
+    def _lan_bind_port(self):
+        return 0
+
+    def _lan_bind_address(self, addr):
+        return "127.0.0.1"
+
+
+class TestTrustGatedWatcher(unittest.TestCase):
+    def make_server(self, detect, *, trusted=None):
+        server = _LoopbackBindTrustedServer(
+            host="127.0.0.1",
+            port=0,
+            bearer_token=TOKEN,
+            storage=QuotaStorage(db_path=":memory:"),
+            config={"activeHoursStart": "00:00", "activeHoursEnd": "23:59"},
+            lan_host_spec="auto",
+            lan_trusted_networks=[HOME] if trusted is None else trusted,
+            lan_detect=detect,
+        )
+        self.addCleanup(server.shutdown)
+        # Serve the primary listener so shutdown() has a loop to stop; trust
+        # transitions are driven by direct _lan_tick() calls below.
+        threading.Thread(target=server.server.serve_forever, daemon=True).start()
+        return server
+
+    def test_losing_trust_closes_the_listener_and_returning_reopens_it(self):
+        state = {"fp": fingerprint()}
+        server = self.make_server(lambda: state["fp"])
+
+        server._lan_tick()
+        self.assertEqual(server.lan_address, "192.168.1.20")
+        with server._lan_lock:
+            first = server._lan_server
+        self.assertIsNotNone(first)
+
+        # Same subnet, different router: only the gateway MAC can tell them apart.
+        state["fp"] = fingerprint(gateway_mac="02:00:00:00:00:02")
+        server._lan_tick()
+        self.assertIsNone(server.lan_address)
+        with server._lan_lock:
+            self.assertIsNone(server._lan_server)
+
+        state["fp"] = fingerprint()
+        server._lan_tick()
+        self.assertEqual(server.lan_address, "192.168.1.20")
+        with server._lan_lock:
+            self.assertIsNotNone(server._lan_server)
+            self.assertIsNot(server._lan_server, first)
+
+    def test_leaving_the_network_closes_the_listener(self):
+        state = {"fp": fingerprint()}
+        server = self.make_server(lambda: state["fp"])
+
+        server._lan_tick()
+        self.assertEqual(server.lan_address, "192.168.1.20")
+
+        state["fp"] = fingerprint(ipv4="192.168.2.20")  # different Wi-Fi subnet
+        server._lan_tick()
+        self.assertIsNone(server.lan_address)
+
+        state["fp"] = None  # radio asleep / no default route
+        server._lan_tick()
+        self.assertIsNone(server.lan_address)
+
+    def test_empty_trust_list_never_binds_and_warns_once(self):
+        server = self.make_server(lambda: fingerprint(), trusted=[])
+        with self.assertLogs("ai_quota_monitor.server", level="WARNING") as captured:
+            server._lan_tick()
+            server._lan_tick()
+        self.assertIsNone(server.lan_address)
+        self.assertEqual(len(captured.records), 1)
+        self.assertIn("lan-trust --write", captured.records[0].getMessage())
+
+    def test_trusted_network_config_is_read_from_the_config_dict(self):
+        server = QuotaHTTPServer(
+            host="127.0.0.1",
+            port=0,
+            bearer_token=TOKEN,
+            storage=QuotaStorage(db_path=":memory:"),
+            config={"lanTrustedNetworks": [HOME]},
+            lan_host_spec="auto",
+        )
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.server.serve_forever, daemon=True).start()
+        self.assertEqual(server._lan_trusted_networks, [HOME])
+
+
+class TestCliLanTrust(unittest.TestCase):
+    def run_cli(self, argv, detected):
+        from collector import cli
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch("collector.cli.detect_network", return_value=detected), patch(
+            "sys.argv", ["ai-quota-collector", "lan-trust"] + argv
+        ), redirect_stdout(stdout), redirect_stderr(stderr):
+            cli.main()
+        return stdout.getvalue(), stderr.getvalue()
+
+    def write_config(self, path):
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "bearerToken": "synthetic-test-token",
+                    "relayKeyHex": "00" * 32,
+                    "lanHost": "auto",
+                },
+                handle,
+            )
+
+    def test_prints_the_detected_entry_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            self.write_config(cfg_path)
+            before = _read_text(cfg_path)
+
+            stdout, _ = self.run_cli(["--name", "home", "--config", cfg_path], fingerprint())
+
+            self.assertEqual(
+                json.loads(stdout),
+                {"name": "home", "subnet": "192.168.1.0/24", "gatewayMac": GATEWAY_MAC},
+            )
+            self.assertEqual(_read_text(cfg_path), before)
+
+    def test_no_gateway_mac_omits_the_mac(self):
+        stdout, _ = self.run_cli(["--name", "home", "--no-gateway-mac"], fingerprint())
+        self.assertNotIn("gatewayMac", json.loads(stdout))
+
+    def test_refuses_a_public_network(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            self.write_config(cfg_path)
+            before = _read_text(cfg_path)
+            from collector import cli
+
+            with patch(
+                "collector.cli.detect_network", return_value=fingerprint(ipv4="8.8.8.8", prefix=32)
+            ), patch("sys.argv", ["ai-quota-collector", "lan-trust", "--write", "--config", cfg_path]), redirect_stderr(
+                io.StringIO()
+            ), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(_read_text(cfg_path), before)
+
+    def test_write_appends_dedupes_and_preserves_secrets(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            self.write_config(cfg_path)
+
+            _, _ = self.run_cli(["--name", "home", "--write", "--config", cfg_path], fingerprint())
+            stdout, _ = self.run_cli(
+                ["--name", "home", "--write", "--config", cfg_path], fingerprint()
+            )
+            self.assertIn("already configured", stdout)
+
+            with open(cfg_path, "r", encoding="utf-8") as handle:
+                saved = json.load(handle)
+            self.assertEqual(saved["bearerToken"], "synthetic-test-token")
+            self.assertEqual(saved["relayKeyHex"], "00" * 32)
+            self.assertEqual(saved["lanHost"], "auto")
+            self.assertEqual(
+                saved["lanTrustedNetworks"],
+                [{"name": "home", "subnet": "192.168.1.0/24", "gatewayMac": GATEWAY_MAC}],
+            )
+
+    def test_write_adds_a_second_network(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            self.write_config(cfg_path)
+
+            self.run_cli(["--name", "home", "--write", "--config", cfg_path], fingerprint())
+            self.run_cli(
+                ["--name", "office", "--write", "--config", cfg_path],
+                fingerprint(ipv4="10.0.0.9", prefix=24, gateway_ip="10.0.0.1", gateway_mac="02:00:00:00:00:02"),
+            )
+
+            with open(cfg_path, "r", encoding="utf-8") as handle:
+                saved = json.load(handle)
+            self.assertEqual([entry["name"] for entry in saved["lanTrustedNetworks"]], ["home", "office"])
 
 
 class TestCliLanHost(unittest.TestCase):
