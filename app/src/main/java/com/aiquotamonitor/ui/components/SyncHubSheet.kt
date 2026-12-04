@@ -170,6 +170,7 @@ fun SyncHubSheet(
                 isSyncError -> QuotaCoral
                 isStale -> QuotaAmber
                 connectionState == ConnectionState.TAILSCALE_LIVE -> QuotaEmerald
+                connectionState == ConnectionState.LAN_LIVE -> QuotaEmerald
                 connectionState == ConnectionState.CLOUD_RELAY_SYNCED -> QuotaCyan
                 connectionState == ConnectionState.DEMO_SEED -> QuotaAmber
                 connectionState == ConnectionState.SYNCING -> MaterialTheme.colorScheme.primary
@@ -282,7 +283,7 @@ fun SyncHubSheet(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "1. Tailscale Live Daemon:",
+                                text = "1. Collector (Tailscale):",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -291,6 +292,23 @@ fun SyncHubSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (settings.tailscaleUrl.isNotBlank()) QuotaCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "1. Collector (Home LAN):",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = if (settings.lanUrl.isNotBlank()) settings.lanUrl else "Not configured",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (settings.lanUrl.isNotBlank()) QuotaCyan else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 

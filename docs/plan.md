@@ -47,7 +47,7 @@ flowchart LR
         AGY["agy CLI (/usage)"]
         OC["opencode.db + Zen Go API"]
         GROK["~/.grok/auth.json + Grok Billing API"]
-        Collector["Quota Collector Daemon\n(Single-Flight Lock + SQLite History + Pace Engine)"]
+        Collector["Quota Collector Daemon\n(Tailscale primary + optional LAN listener\nSingle-Flight Lock + SQLite History + Pace Engine)"]
         AGY --> Collector
         OC --> Collector
         GROK --> Collector
@@ -58,7 +58,7 @@ flowchart LR
     end
 
     subgraph Pixel8Pro["Pixel 8 Pro (Native Android App, SDK 34-36)"]
-        Client["QuotaRepositoryImpl\n(Tailscale Primary -> Gist Fallback + 2h Staleness Check)"]
+        Client["QuotaRepositoryImpl\n(last-good -> Tailscale -> LAN (trusted) -> Gist fallback\n+ 2h Staleness Check)"]
         Store["PreferencesStore + KeystoreSecretStore\n(Fail-Closed AES-GCM Keystore + Snapshot Cache)"]
         UI["Jetpack Compose Hybrid Master UI\n(Dynamic Color + Canvas Gauges + Scrubber Dock)"]
         Widget["Jetpack Glance Widgets\n(2x2 Compact & 4x2 Wide)"]
@@ -68,9 +68,49 @@ flowchart LR
     end
 
     Collector -- "1. Push AES-256-GCM Envelope (nonce, ciphertext, tag)" --> Gist
-    Pixel8Pro -- "2a. Live Refresh / Smart Prime / Active Hours (Tailscale HTTP)" --> Collector
+    Pixel8Pro -- "2a. Live Refresh / Smart Prime / Active Hours (Tailscale HTTP + bearer)" --> Collector
+    Pixel8Pro -- "2a-ii. Home LAN HTTP (HMAC-signed, no bearer)" --> Collector
     Pixel8Pro -- "2b. Fallback Fetch + Local AES-GCM Decrypt" --> Gist
 ```
+
+**Optional home-LAN path.** The collector's primary listener (`host`, normally
+the Tailscale IPv4) keeps accepting `Authorization: Bearer` and HMAC signatures.
+When `lanHost` is set, a second listener binds the same port on an RFC1918
+address (`10/8`, `172.16/12`, `192.168/16` only; `auto` follows the default
+route) and accepts **only** `X-AQM-Signature: t=<unix>,n=<nonce>,s=<hex>` where
+the HMAC-SHA256 key is the bearer token and the message is
+`METHOD\npath\nt\nnonce` (path without the query string). Signatures are
+fresh-window bounded (±120s) and nonce-single-use, so the bearer token never
+travels over cleartext Wi-Fi. A watcher re-resolves the LAN address every 30
+seconds and binds, rebinds, or closes just that listener; the primary listener
+and its Tailscale wait/exit-75 behaviour are unchanged.
+
+**Trusted-network gating (fail closed).** `lanHost` is not enough on its own.
+The LAN address is bound only when the current network matches an entry in
+`lanTrustedNetworks` (`{"name", "subnet", "gatewayMac"?}`): the default-route
+interface's IPv4 must sit inside an RFC1918 subnet, and when that entry names a
+gateway MAC it must match the ARP MAC of the default gateway (normalised,
+because macOS prints ARP octets unpadded). An explicit `lanHost` IPv4 passes
+through the same check and must also be inside the matched subnet. An empty or
+absent trust list, a public/wildcard subnet, an unknown gateway, or a missing
+default route all mean "not trusted", so the listener stays closed. Wi-Fi SSIDs
+cannot be read from a launchd agent on current macOS (`ipconfig getsummary`
+redacts them without Location Services); `python3 -m collector lan-trust
+--write` fingerprints interface, prefix, gateway, and gateway MAC and appends
+the entry (deduplicated by subnet plus MAC). Because the watcher re-evaluates
+trust every tick, leaving home closes the listener and returning reopens it.
+
+**Endpoint order.** Each refresh tries the last collector path that worked
+first, then the other collector path: last-good → Tailscale bearer → LAN HMAC
+signature. The Gist relay is fetched only after both collector paths fail
+(`forceTailscale` means collector-only: it walks both collector paths but never
+falls back to Gist). A successful LAN request reports `ConnectionState.LAN_LIVE`;
+the Tailscale path reports its own live state, and cached/seed results report
+offline/demo. Cleartext `http://` is allowed only for private or Tailscale
+hosts, including local names (`.local`, `.home.arpa`, `.home`, `.lan`) — those
+go through a private-address-only `Dns` on both the bearer and signed clients,
+so a local name typed into either URL field cannot resolve to a public address,
+while `*.ts.net` MagicDNS still resolves normally.
 
 ### 3.2 Native Android App Architecture (Clean Architecture + UDF)
 

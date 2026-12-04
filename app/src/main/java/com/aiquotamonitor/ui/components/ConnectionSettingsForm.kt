@@ -99,6 +99,7 @@ fun ConnectionSettingsForm(
     isSyncing: Boolean = false
 ) {
     var tailscaleUrl by remember(settings.tailscaleUrl) { mutableStateOf(settings.tailscaleUrl) }
+    var lanUrl by remember(settings.lanUrl) { mutableStateOf(settings.lanUrl) }
     var tailscaleToken by remember(settings.tailscaleToken) { mutableStateOf(settings.tailscaleToken) }
     var gistId by remember(settings.gistId) { mutableStateOf(settings.gistId) }
     var gistAesKey by remember(settings.gistAesKey) { mutableStateOf(settings.gistAesKey) }
@@ -138,7 +139,7 @@ fun ConnectionSettingsForm(
             )
 
             Text(
-                text = "1. Primary: Tailscale Live Daemon",
+                text = "1. Primary: Collector (Tailscale or Home LAN)",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
@@ -158,10 +159,36 @@ fun ConnectionSettingsForm(
             )
 
             OutlinedTextField(
+                value = lanUrl,
+                onValueChange = { lanUrl = it },
+                label = { Text("LAN URL (optional)") },
+                placeholder = { Text("http://192.168.1.20:8741") },
+                supportingText = {
+                    Text(
+                        text = "IP address recommended; .local / .home.arpa names also accepted. Requests are HMAC-signed.",
+                        fontSize = 11.sp
+                    )
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = QuotaCyan,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                )
+            )
+
+            OutlinedTextField(
                 value = tailscaleToken,
                 onValueChange = { tailscaleToken = it },
-                label = { Text("Bearer Token (Optional)") },
-                placeholder = { Text("Auth bearer token") },
+                label = { Text("Collector Token (Optional)") },
+                placeholder = { Text("Shared collector secret") },
+                supportingText = {
+                    Text(
+                        text = "Never sent over the home LAN; LAN requests are HMAC-signed with it.",
+                        fontSize = 11.sp
+                    )
+                },
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth(),
@@ -236,6 +263,7 @@ fun ConnectionSettingsForm(
             val currentSettings = {
                 SyncSettings(
                     tailscaleUrl = tailscaleUrl.trim(),
+                    lanUrl = lanUrl.trim(),
                     tailscaleToken = tailscaleToken.trim(),
                     gistId = gistId.trim(),
                     gistAesKey = gistAesKey.trim(),

@@ -139,6 +139,7 @@ fun DashboardScreen(
                 isSyncError -> QuotaCoral
                 isStale -> QuotaAmber
                 connectionState == ConnectionState.TAILSCALE_LIVE -> QuotaEmerald
+                connectionState == ConnectionState.LAN_LIVE -> QuotaEmerald
                 connectionState == ConnectionState.CLOUD_RELAY_SYNCED -> QuotaCyan
                 connectionState == ConnectionState.DEMO_SEED -> QuotaAmber
                 connectionState == ConnectionState.SYNCING -> MaterialTheme.colorScheme.primary

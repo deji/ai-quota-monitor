@@ -135,6 +135,7 @@ class QuotaViewModelTest {
             val latest = _settingsFlow.value
             _settingsFlow.value = latest.copy(
                 tailscaleUrl = settings.tailscaleUrl,
+                lanUrl = settings.lanUrl,
                 tailscaleToken = settings.tailscaleToken,
                 gistId = settings.gistId,
                 gistAesKey = settings.gistAesKey,
@@ -146,6 +147,7 @@ class QuotaViewModelTest {
             val latest = _settingsFlow.value
             _settingsFlow.value = latest.copy(
                 tailscaleUrl = settings.tailscaleUrl,
+                lanUrl = settings.lanUrl,
                 tailscaleToken = settings.tailscaleToken,
                 gistId = settings.gistId,
                 gistAesKey = settings.gistAesKey,
@@ -160,6 +162,7 @@ class QuotaViewModelTest {
                 val latest = _settingsFlow.value
                 latest.copy(
                     tailscaleUrl = overrideSettings.tailscaleUrl,
+                    lanUrl = overrideSettings.lanUrl,
                     tailscaleToken = overrideSettings.tailscaleToken,
                     gistId = overrideSettings.gistId,
                     gistAesKey = overrideSettings.gistAesKey,
@@ -346,8 +349,7 @@ class QuotaViewModelTest {
     }
 
     @Test
-    fun testTestConnectionFailureSurfacesSyncError() = runTest(testDispatcher) {
-        val fakeRepo = FakeQuotaRepository().apply {
+    fun testTestConnectionFailureSurfacesSyncError() = runTest(testDispatcher) {        val fakeRepo = FakeQuotaRepository().apply {
             shouldFailRefresh = true
             refreshErrorMessage = "Daemon unreachable at 8741"
         }
@@ -363,6 +365,28 @@ class QuotaViewModelTest {
         assertTrue(viewModel.isSyncError.value)
         assertNotNull(viewModel.userMessage.value)
         assertTrue(viewModel.userMessage.value!!.contains("Daemon unreachable at 8741"))
+    }
+
+    @Test
+    fun testPrimeGrokWithLanOnlySettingsIsNotReportedAsOfflineSimulation() = runTest(testDispatcher) {
+        val fakeRepo = FakeQuotaRepository(
+            initialSettings = SyncSettings(
+                lanUrl = "http://192.168.1.20:8741",
+                tailscaleToken = "test-token"
+            )
+        )
+        val viewModel = QuotaViewModel(fakeRepo, preferencesStore)
+
+        viewModel.primeGrok()
+        advanceUntilIdle()
+
+        val message = viewModel.userMessage.value
+        assertNotNull(message)
+        assertFalse(
+            "A LAN-only collector must not be labelled an offline simulation",
+            message!!.contains("Offline Simulation")
+        )
+        assertTrue(message.contains("successfully via collector"))
     }
 
     @Test

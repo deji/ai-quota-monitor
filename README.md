@@ -76,6 +76,60 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
    python3 -m collector serve --host tailscale --port 8741
    ```
 
+   **Optional home-LAN listener (same port, trusted networks only).** The
+   primary listener keeps the bearer-token behaviour. Add `--lan-host auto` (or
+   an explicit RFC1918 IPv4) **and** at least one trusted network to also answer
+   on the home Wi-Fi:
+
+   ```bash
+   python3 -m collector lan-trust --write   # once on each home network
+   python3 -m collector serve --host tailscale --lan-host auto
+   ```
+
+   `lanHost` in `~/.config/ai-quota-monitor/config.json` accepts `""` (default,
+   LAN listener off), `auto` (the IPv4 on the default-route interface, via
+   `/sbin/route -n get default` and `/usr/sbin/ipconfig getifaddr`), or an
+   explicit IPv4. `AQM_LAN_HOST` and `serve --lan-host` override the config
+   file. Only RFC1918 addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+   `192.168.0.0/16`) are ever bound; a public, loopback, or CGNAT result is
+   refused with a warning and never bound.
+
+   `lanTrustedNetworks` gates that listener **fail-closed**. Each entry is
+   `{"name": "<label>", "subnet": "<RFC1918 CIDR>"}` with a `gatewayMac` key
+   (`aa:bb:cc:dd:ee:ff`) when the router should be pinned.
+   `python3 -m collector lan-trust --write` fingerprints
+   the current network (interface IPv4 and prefix, default gateway, gateway MAC)
+   and appends it, deduplicated by subnet plus gateway MAC, so run it once on
+   every home network you trust. Without `--write` the command only prints the
+   entry; `--no-gateway-mac` matches on subnet alone. Wi-Fi SSIDs are not
+   readable from a launchd agent on current macOS (`ipconfig getsummary` redacts
+   them without Location Services), so the gateway fingerprint is what tells two
+   networks with the same subnet apart. With `lanHost` set but
+   `lanTrustedNetworks` empty or absent, the listener never binds and logs how to
+   add a network. The 30-second watcher re-evaluates trust, so leaving a trusted
+   network closes the listener and returning reopens it.
+
+   The LAN listener **never accepts a bearer token**. Every LAN request carries
+   `X-AQM-Signature: t=<unix-seconds>,n=<16-64 hex nonce>,s=<hex HMAC-SHA256>`
+   over `METHOD\npath\nt\nnonce` (path without the query string), keyed by the
+   bearer token. Signatures are valid for 120 seconds and each nonce is
+   single-use (in-memory replay cache). Quota responses stay readable on the
+   home network; the token itself never travels there.
+
+   **App: LAN URL.** The app can store an optional LAN URL such as
+   `http://192.168.1.20:8741`. It is tried after Tailscale, signs every request
+   with HMAC instead of sending the bearer token in cleartext, and only uses the
+   LAN path when the address resolves privately. An IP address with a DHCP
+   reservation on the router is recommended. `.local` relies on mDNS/Bonjour and
+   may be blocked by mesh or guest Wi-Fi; `.home.arpa`, `.home`, and `.lan`
+   rely on the router's DNS and fail when Android Private DNS is set to a
+   provider hostname. Every local name is resolved through a
+   private-address-only DNS on both the Tailscale and LAN clients, so a local
+   name typed into either URL field can never reach a public address. The
+   "Collector Token" field is the HMAC shared secret: the Tailscale path sends
+   it as a bearer token, while the LAN path only ever signs with it and never
+   transmits it.
+
 4. **Install as a login `launchd` agent** (comes back after a restart once you are logged in):
    ```bash
    python3 -m collector install-launchd

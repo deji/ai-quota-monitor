@@ -1,15 +1,24 @@
 """Tailscale HTTP daemon and quota service with scrubbed error logging."""
 import datetime
+import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from collector.config import save_config
+from collector.config import (
+    NetworkFingerprint,
+    detect_network,
+    resolve_trusted_lan_host,
+    save_config,
+    trusted_network_entries,
+)
 from collector.crypto_relay import encrypt_snapshot, publish_to_gist
 from collector.healthchecks import ping_healthchecks, prepare_healthchecks_url
 from collector.providers import collect_all_quotas
@@ -18,6 +27,96 @@ from collector.storage import QuotaStorage
 
 # Configure logger with scrubber filter
 logger = logging.getLogger("ai_quota_monitor.server")
+
+SIGNATURE_HEADER = "X-AQM-Signature"
+SIGNATURE_WINDOW_SECONDS = 120
+_NONCE_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_SIGNATURE_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def compute_request_signature(token: str, method: str, path: str, t: int, nonce: str) -> str:
+    """HMAC-SHA256 hex over f"{METHOD}\\n{path}\\n{t}\\n{nonce}" keyed by the bearer token.
+
+    The bearer token never travels on the LAN: the app signs each request with it
+    instead. Method is upper-case and path excludes the query string.
+    """
+    key = (token or "").strip().encode("utf-8")
+    message = f"{str(method).upper()}\n{path}\n{int(t)}\n{nonce}".encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def _parse_signature_header(value: Optional[str]):
+    """Parse ``t=<int>,n=<nonce>,s=<hex>`` or return None when malformed."""
+    if not value:
+        return None
+    fields: Dict[str, str] = {}
+    for chunk in value.split(","):
+        key, sep, raw = chunk.partition("=")
+        if not sep:
+            return None
+        key = key.strip()
+        if key in fields:
+            return None
+        fields[key] = raw.strip()
+    raw_t = fields.get("t")
+    nonce = fields.get("n")
+    signature = fields.get("s")
+    if set(fields) != {"t", "n", "s"}:
+        return None
+    try:
+        t = int(raw_t)
+    except (TypeError, ValueError):
+        return None
+    if not _NONCE_RE.match(nonce):
+        return None
+    if not _SIGNATURE_RE.match(signature):
+        return None
+    return t, nonce, signature
+
+
+class RequestSignatureVerifier:
+    """Verify HMAC-signed requests and reject replayed nonces.
+
+    One instance is shared by every listener of a server so a signature accepted
+    on the LAN cannot be replayed against the primary listener. An empty token
+    fails closed, exactly like bearer authentication.
+    """
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        window_seconds: int = SIGNATURE_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ):
+        self._token = (token or "").strip()
+        self._window = max(1, int(window_seconds))
+        self._clock = clock
+        self._seen: Dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def verify(self, header_value: Optional[str], method: str, path: str) -> bool:
+        if not self._token:
+            return False
+        parsed = _parse_signature_header(header_value)
+        if parsed is None:
+            return False
+        t, nonce, signature = parsed
+        now = int(self._clock())
+        if abs(now - t) > self._window:
+            return False
+        expected = compute_request_signature(self._token, method, path, t, nonce)
+        if not hmac.compare_digest(expected, signature):
+            return False
+        with self._lock:
+            # Remember each nonce until its timestamp can no longer pass the window
+            # check (t + window), not for a window after it was first seen: a
+            # future-skewed t stays valid longer than `now + window`.
+            self._seen = {seen: expiry for seen, expiry in self._seen.items() if expiry >= now}
+            if nonce in self._seen:
+                return False
+            self._seen[nonce] = t + self._window
+        return True
 
 
 def _sanitize_log_text(text: str) -> str:
@@ -46,8 +145,30 @@ def _validate_hh_mm(val: Any) -> bool:
         return False
 
 
+class _SharedHandlerState:
+    """State every listener of one server sees, including the snapshot cache."""
+
+    def __init__(
+        self,
+        bearer_token: str,
+        storage: Optional[QuotaStorage],
+        config: Dict[str, Any],
+        config_path: Optional[str],
+        lock: threading.Lock,
+        signature_verifier: RequestSignatureVerifier,
+    ):
+        self.bearer_token = bearer_token
+        self.storage = storage
+        self.config = config
+        self.config_path = config_path
+        self.lock = lock
+        self.signature_verifier = signature_verifier
+        self.server_start_time = time.time()
+        self.cached_snapshot: Optional[Dict[str, Any]] = None
+
+
 class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
-    """HTTP request handler with bearer auth enforcement and scrubbed logging."""
+    """HTTP request handler with auth enforcement and scrubbed logging."""
 
     server_start_time: float = time.time()
     bearer_token: str = ""
@@ -55,7 +176,10 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
     config: Dict[str, Any] = {}
     config_path: Optional[str] = None
     lock: Optional[threading.Lock] = None
-    cached_snapshot: Optional[Dict[str, Any]] = None
+    shared_state: Optional[_SharedHandlerState] = None
+    # The primary (Tailscale) listener accepts bearer or signature; the LAN
+    # listener sets this False so it can only ever see a signed request.
+    allow_bearer: bool = True
 
     def log_message(self, format: str, *args: Any) -> None:
         """Override standard log_message to enforce scrubbed output."""
@@ -72,9 +196,9 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
-    def _is_authenticated(self) -> bool:
+    def _is_bearer_authenticated(self) -> bool:
         """Verify Authorization: Bearer <token> against configured bearer_token.
-        
+
         Fails closed (returns False) if bearer_token is empty or whitespace.
         """
         if not self.bearer_token or not self.bearer_token.strip():
@@ -83,9 +207,26 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
         auth_header = self.headers.get("Authorization", "")
         parts = auth_header.strip().split(" ", 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
-            import hmac
             return hmac.compare_digest(parts[1].strip(), self.bearer_token.strip())
         return False
+
+    def _is_signature_authenticated(self) -> bool:
+        """Verify the HMAC signing header. Never logs the header or token."""
+        state = self.shared_state
+        if state is None or state.signature_verifier is None:
+            return False
+        header_value = self.headers.get(SIGNATURE_HEADER)
+        if not header_value:
+            return False
+        path = self.path.split("?", 1)[0]
+        return state.signature_verifier.verify(header_value, self.command, path)
+
+    def _is_authenticated(self) -> bool:
+        if self._is_signature_authenticated():
+            return True
+        if not self.allow_bearer:
+            return False
+        return self._is_bearer_authenticated()
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
@@ -100,9 +241,11 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/quota":
-            if self.cached_snapshot is None:
-                self.cached_snapshot = self._refresh_quota(publish_relay=False, manual_refresh=False, force_prime=False)
-            self._send_json_response(200, self.cached_snapshot)
+            state = self.shared_state
+            snapshot = state.cached_snapshot if state is not None else None
+            if snapshot is None:
+                snapshot = self._refresh_quota(publish_relay=False, manual_refresh=False, force_prime=False)
+            self._send_json_response(200, snapshot)
             return
 
         if path == "/v1/history":
@@ -228,12 +371,14 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 logger.warning("Failed to publish relay snapshot: %s", type(e).__name__)
 
-        self.__class__.cached_snapshot = snapshot
+        state = self.shared_state
+        if state is not None:
+            state.cached_snapshot = snapshot
         return snapshot
 
 
 class QuotaHTTPServer:
-    """Threaded HTTP daemon for Tailscale quota serving."""
+    """Threaded HTTP daemon: a primary Tailscale listener plus an optional LAN listener."""
 
     def __init__(
         self,
@@ -243,6 +388,11 @@ class QuotaHTTPServer:
         storage: Optional[QuotaStorage] = None,
         config: Optional[Dict[str, Any]] = None,
         config_path: Optional[str] = None,
+        lan_host_spec: str = "",
+        lan_lookup: Optional[Callable[[], Optional[str]]] = None,
+        lan_poll_seconds: float = 30.0,
+        lan_trusted_networks: Any = None,
+        lan_detect: Optional[Callable[[], Optional[NetworkFingerprint]]] = None,
     ):
         self.host = host
         self.port = port
@@ -255,20 +405,182 @@ class QuotaHTTPServer:
         self._bg_thread: Optional[threading.Thread] = None
         self._health_thread: Optional[threading.Thread] = None
 
-        # Isolate handler class attributes per server instance
+        self._lan_host_spec = str(lan_host_spec or "").strip()
+        # `lan_lookup` is a hermetic test seam that returns an address directly and
+        # bypasses trust. Production always goes through `lanTrustedNetworks`.
+        self._lan_lookup = lan_lookup
+        if lan_trusted_networks is None:
+            self._lan_trusted_networks = trusted_network_entries(self.config)
+        else:
+            self._lan_trusted_networks = trusted_network_entries(
+                {"lanTrustedNetworks": lan_trusted_networks}
+            )
+        self._lan_detect = lan_detect or detect_network
+        self._lan_trust_warned = False
+        try:
+            self._lan_poll_seconds = max(0.05, float(lan_poll_seconds))
+        except (TypeError, ValueError):
+            self._lan_poll_seconds = 30.0
+        self._lan_lock = threading.Lock()
+        self._lan_server: Optional[ThreadingHTTPServer] = None
+        self._lan_listener_thread: Optional[threading.Thread] = None
+        self._lan_address: Optional[str] = None
+        self._lan_thread: Optional[threading.Thread] = None
+
+        verifier = RequestSignatureVerifier(self.bearer_token)
+        state = _SharedHandlerState(
+            bearer_token=self.bearer_token,
+            storage=self.storage,
+            config=self.config,
+            config_path=self.config_path,
+            lock=self.lock,
+            signature_verifier=verifier,
+        )
+
+        # Isolate handler class attributes per server instance, but keep one
+        # shared state object so both listeners see the same snapshot cache.
         class InstanceHTTPHandler(ScrubbedHTTPHandler):
-            pass
+            allow_bearer = True
 
-        InstanceHTTPHandler.bearer_token = self.bearer_token
-        InstanceHTTPHandler.storage = self.storage
-        InstanceHTTPHandler.config = self.config
-        InstanceHTTPHandler.config_path = self.config_path
-        InstanceHTTPHandler.lock = self.lock
-        InstanceHTTPHandler.server_start_time = time.time()
-        InstanceHTTPHandler.cached_snapshot = None
+        class LanHTTPHandler(ScrubbedHTTPHandler):
+            allow_bearer = False
 
+        for handler_cls in (InstanceHTTPHandler, LanHTTPHandler):
+            handler_cls.bearer_token = self.bearer_token
+            handler_cls.storage = self.storage
+            handler_cls.config = self.config
+            handler_cls.config_path = self.config_path
+            handler_cls.lock = self.lock
+            handler_cls.shared_state = state
+            handler_cls.server_start_time = state.server_start_time
+
+        self._state = state
+        self._signature_verifier = verifier
         self.handler_cls = InstanceHTTPHandler
+        self.lan_handler_cls = LanHTTPHandler
         self.server = ThreadingHTTPServer((self.host, self.port), InstanceHTTPHandler)
+        self.port = int(self.server.server_address[1])
+
+    @property
+    def lan_address(self) -> Optional[str]:
+        """The address the LAN listener is currently bound to, or None."""
+        with self._lan_lock:
+            return self._lan_address
+
+    def _lan_should_skip(self, addr: str) -> bool:
+        """A LAN address equal to the primary bind host would just duplicate it."""
+        return addr == self.host
+
+    def _lan_bind_port(self) -> int:
+        return self.port
+
+    def _lan_bind_address(self, addr: str) -> str:
+        """Address to actually bind for a trusted LAN address.
+
+        Separate from the resolved address so tests can exercise trust gating
+        hermetically on loopback without weakening the RFC1918 filter.
+        """
+        return addr
+
+    def _lan_resolve(self) -> Optional[str]:
+        if self._lan_lookup is not None:
+            return self._lan_lookup()
+        return resolve_trusted_lan_host(
+            self._lan_host_spec,
+            self._lan_trusted_networks,
+            detect=self._lan_detect,
+        )
+
+    def _warn_untrusted_once(self) -> None:
+        if self._lan_trust_warned:
+            return
+        self._lan_trust_warned = True
+        logger.warning(
+            "LAN listener disabled: lanHost is set but lanTrustedNetworks is empty. "
+            "Add this network with: python3 -m collector lan-trust --write"
+        )
+
+    def _lan_tick(self) -> None:
+        """Resolve, then bind/rebind/close the LAN listener. Never raises."""
+        if not self._lan_host_spec:
+            return
+        if self._lan_lookup is None and not self._lan_trusted_networks:
+            # Fail closed: an unconfigured trust list must never expose the LAN.
+            self._warn_untrusted_once()
+            resolved = None
+        else:
+            try:
+                resolved = self._lan_resolve()
+            except Exception as exc:  # noqa: BLE001 - a lookup must not kill the watcher
+                logger.warning("LAN address lookup failed: %s", type(exc).__name__)
+                resolved = None
+        addr = str(resolved).strip() if resolved else None
+        with self._lan_lock:
+            current = self._lan_address
+        if addr == current:
+            return
+
+        self._close_lan_listener()
+        if not addr:
+            return
+        if self._lan_should_skip(addr):
+            logger.warning("LAN listener skipped: address matches the primary bind host")
+            return
+        bind_addr = self._lan_bind_address(addr)
+        try:
+            lan_server = ThreadingHTTPServer((bind_addr, self._lan_bind_port()), self.lan_handler_cls)
+        except OSError as exc:
+            logger.warning("LAN listener bind failed: %s", type(exc).__name__)
+            return
+        with self._lan_lock:
+            if self._stop_event.is_set():
+                lan_server.server_close()
+                return
+            listener = threading.Thread(
+                target=lan_server.serve_forever,
+                daemon=True,
+                name="lan-listener",
+            )
+            listener.start()
+            self._lan_server = lan_server
+            self._lan_listener_thread = listener
+            self._lan_address = addr
+        logger.info("LAN listener bound to %s:%s", addr, lan_server.server_address[1])
+
+    def _close_lan_listener(self) -> None:
+        with self._lan_lock:
+            lan_server = self._lan_server
+            listener = self._lan_listener_thread
+            self._lan_server = None
+            self._lan_listener_thread = None
+            self._lan_address = None
+        if lan_server is not None:
+            try:
+                lan_server.shutdown()
+            except Exception as exc:  # noqa: BLE001 - closing must never raise
+                logger.warning("LAN listener shutdown failed: %s", type(exc).__name__)
+            try:
+                lan_server.server_close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LAN listener close failed: %s", type(exc).__name__)
+        if listener is not None and listener is not threading.current_thread() and listener.is_alive():
+            listener.join(timeout=1.0)
+
+    def _lan_watcher_worker(self) -> None:
+        """Re-resolve the LAN address on a timer so DHCP changes never stop the daemon."""
+        self._lan_tick()
+        while not self._stop_event.wait(self._lan_poll_seconds):
+            self._lan_tick()
+
+    def _start_lan_watcher(self) -> None:
+        if not self._lan_host_spec or self._lan_thread is not None:
+            return
+        self._lan_thread = threading.Thread(
+            target=self._lan_watcher_worker,
+            daemon=True,
+            name="lan-watcher",
+        )
+        self._lan_thread.start()
 
     def _background_poll_worker(self) -> None:
         """Periodic background poll that refreshes quotas and publishes to Gist."""
@@ -294,7 +606,7 @@ class QuotaHTTPServer:
                             publish_to_gist(envelope, gist_id=gist_id)
                         except Exception as e:
                             logger.warning("Failed to publish relay snapshot in background loop: %s", type(e).__name__)
-                    self.handler_cls.cached_snapshot = snapshot
+                    self._state.cached_snapshot = snapshot
             except Exception as e:
                 logger.warning("Background poll error: %s", type(e).__name__)
 
@@ -314,6 +626,7 @@ class QuotaHTTPServer:
 
     def serve_forever(self) -> None:
         """Start listening for incoming requests and run background polling daemon."""
+        self._start_lan_watcher()
         if self._bg_thread is None:
             self._bg_thread = threading.Thread(
                 target=self._background_poll_worker,
@@ -331,10 +644,13 @@ class QuotaHTTPServer:
         self.server.serve_forever()
 
     def shutdown(self) -> None:
-        """Stop server, signal background threads, and release port."""
+        """Stop server, close the LAN listener, signal threads, and release ports."""
         self._stop_event.set()
+        self._close_lan_listener()
         self.server.shutdown()
         self.server.server_close()
+        if self._lan_thread and self._lan_thread.is_alive():
+            self._lan_thread.join(timeout=1.0)
         if self._bg_thread and self._bg_thread.is_alive():
             self._bg_thread.join(timeout=1.0)
         if self._health_thread and self._health_thread.is_alive():

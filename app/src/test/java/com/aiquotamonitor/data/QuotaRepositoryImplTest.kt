@@ -3,6 +3,8 @@ package com.aiquotamonitor.data
 import androidx.compose.ui.graphics.Color
 import com.aiquotamonitor.data.local.PreferencesStore
 import com.aiquotamonitor.data.local.SeedData
+import com.aiquotamonitor.data.remote.CollectorAuth
+import com.aiquotamonitor.data.remote.CollectorPath
 import com.aiquotamonitor.data.remote.GistRelayClient
 import com.aiquotamonitor.data.remote.TailscaleApiClient
 import com.aiquotamonitor.data.repository.ConnectionState
@@ -47,7 +49,8 @@ class QuotaRepositoryImplTest {
         var shouldFailFetch: Boolean = false,
         var shouldFailRefresh: Boolean = false,
         var shouldFailPrime: Boolean = false,
-        var shouldFailActiveHours: Boolean = false
+        var shouldFailActiveHours: Boolean = false,
+        var shouldFailSigned: Boolean = false
     ) : TailscaleApiClient() {
         var fetchQuotaCalled = false
         var triggerRefreshCalled = false
@@ -55,30 +58,50 @@ class QuotaRepositoryImplTest {
         var updateActiveHoursCalled = false
         var lastUpdatedStart: String? = null
         var lastUpdatedEnd: String? = null
+        val authAttempts = mutableListOf<CollectorAuth>()
+        val baseUrlAttempts = mutableListOf<String>()
 
-        override fun fetchQuota(baseUrl: String, token: String?): QuotaSnapshot {
+        private fun recordAttempt(baseUrl: String, auth: CollectorAuth) {
+            authAttempts += auth
+            baseUrlAttempts += baseUrl
+            if (auth == CollectorAuth.SIGNED && shouldFailSigned) {
+                throw IOException("LAN signed request failed")
+            }
+        }
+
+        override fun fetchQuota(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
+            recordAttempt(baseUrl, auth)
             fetchQuotaCalled = true
-            if (shouldFailFetch) throw IOException("Tailscale fetch network error")
+            if (shouldFailFetch && auth == CollectorAuth.BEARER) throw IOException("Tailscale fetch network error")
             return mockSnapshot
         }
 
-        override fun triggerRefresh(baseUrl: String, token: String?): QuotaSnapshot {
+        override fun triggerRefresh(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
+            recordAttempt(baseUrl, auth)
             triggerRefreshCalled = true
-            if (shouldFailRefresh) throw IOException("Tailscale refresh daemon error")
+            if (shouldFailRefresh && auth == CollectorAuth.BEARER) throw IOException("Tailscale refresh daemon error")
             return mockSnapshot
         }
 
-        override fun primeGrok(baseUrl: String, token: String?): QuotaSnapshot {
+        override fun primeGrok(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
+            recordAttempt(baseUrl, auth)
             primeGrokCalled = true
-            if (shouldFailPrime) throw IOException("Tailscale grok prime error")
+            if (shouldFailPrime && auth == CollectorAuth.BEARER) throw IOException("Tailscale grok prime error")
             return mockSnapshot.copy(smartPrime = mockPrimeStatus)
         }
 
-        override fun updateActiveHours(baseUrl: String, token: String?, start: String, end: String): QuotaSnapshot {
+        override fun updateActiveHours(
+            baseUrl: String,
+            token: String?,
+            start: String,
+            end: String,
+            auth: CollectorAuth
+        ): QuotaSnapshot {
+            recordAttempt(baseUrl, auth)
             updateActiveHoursCalled = true
             lastUpdatedStart = start
             lastUpdatedEnd = end
-            if (shouldFailActiveHours) throw IOException("Tailscale active hours error")
+            if (shouldFailActiveHours && auth == CollectorAuth.BEARER) throw IOException("Tailscale active hours error")
             return mockSnapshot.copy(
                 smartPrime = mockPrimeStatus.copy(activeHoursStart = start, activeHoursEnd = end)
             )
@@ -180,7 +203,7 @@ class QuotaRepositoryImplTest {
         assertTrue("Gist client should NOT be called when forceTailscale is true", !fakeGist.fetchCalled)
         assertEquals(ConnectionState.OFFLINE, repository.connectionStateFlow.value)
         assertNotNull(repository.syncErrorFlow.value)
-        assertTrue(repository.syncErrorFlow.value!!.contains("Tailscale refresh failed"))
+        assertTrue(repository.syncErrorFlow.value!!.contains("Collector refresh failed"))
     }
 
     @Test
@@ -209,7 +232,7 @@ class QuotaRepositoryImplTest {
         assertEquals(ConnectionState.DEMO_SEED, repository.connectionStateFlow.value)
         val errorMsg = repository.syncErrorFlow.value
         assertNotNull(errorMsg)
-        assertTrue(errorMsg!!.contains("Tailscale live daemon unreachable"))
+        assertTrue(errorMsg!!.contains("Tailscale unreachable"))
         assertTrue(errorMsg.contains("Cloud relay failed"))
     }
 
@@ -897,13 +920,13 @@ class QuotaRepositoryImplTest {
         var observedState: ConnectionState? = null
         var observedAutoSyncing = false
         val observingClient = object : TailscaleApiClient() {
-            override fun fetchQuota(baseUrl: String, token: String?): QuotaSnapshot {
+            override fun fetchQuota(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
                 observedState = repository.connectionStateFlow.value
                 observedAutoSyncing = repository.isAutoSyncingFlow.value
                 return SeedData.createSeedSnapshot()
             }
 
-            override fun triggerRefresh(baseUrl: String, token: String?): QuotaSnapshot =
+            override fun triggerRefresh(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot =
                 SeedData.createSeedSnapshot()
         }
         repository = QuotaRepositoryImpl(
@@ -934,13 +957,13 @@ class QuotaRepositoryImplTest {
         val manualStarted = CompletableDeferred<Unit>()
         var autoFetchCalls = 0
         val blockingClient = object : TailscaleApiClient() {
-            override fun triggerRefresh(baseUrl: String, token: String?): QuotaSnapshot {
+            override fun triggerRefresh(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
                 manualStarted.complete(Unit)
                 runBlocking { gate.await() }
                 return SeedData.createSeedSnapshot().copy(host = "manual-refresh")
             }
 
-            override fun fetchQuota(baseUrl: String, token: String?): QuotaSnapshot {
+            override fun fetchQuota(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
                 autoFetchCalls++
                 return SeedData.createSeedSnapshot().copy(host = "auto-refresh")
             }
@@ -976,7 +999,7 @@ class QuotaRepositoryImplTest {
         val secondStarted = CompletableDeferred<Unit>()
         val calls = AtomicInteger(0)
         val serializingClient = object : TailscaleApiClient() {
-            override fun triggerRefresh(baseUrl: String, token: String?): QuotaSnapshot {
+            override fun triggerRefresh(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot {
                 val call = calls.incrementAndGet()
                 if (call == 1) {
                     firstStarted.complete(Unit)
@@ -987,7 +1010,7 @@ class QuotaRepositoryImplTest {
                 return SeedData.createSeedSnapshot().copy(host = "host-$call")
             }
 
-            override fun fetchQuota(baseUrl: String, token: String?): QuotaSnapshot =
+            override fun fetchQuota(baseUrl: String, token: String?, auth: CollectorAuth): QuotaSnapshot =
                 SeedData.createSeedSnapshot()
         }
         val repository = QuotaRepositoryImpl(
@@ -1721,5 +1744,245 @@ class QuotaRepositoryImplTest {
         assertEquals(amber, widgetHealthColor(79.999, QuotaPolarity.USED))
         assertEquals(amber, widgetHealthColor(50.0, QuotaPolarity.USED))
         assertEquals(emerald, widgetHealthColor(49.999, QuotaPolarity.USED))
+    }
+
+    // ---- Home-LAN collector fallback (Issue #25 / LAN endpoint selection) ----
+
+    private fun dualCollectorSettings() = SyncSettings(
+        tailscaleUrl = "http://100.115.92.2:8741",
+        lanUrl = "http://192.168.1.20:8741",
+        tailscaleToken = "test_token"
+    )
+
+    @Test
+    fun testTailscaleFailureFallsBackToLanAndPersistsLastGood() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailRefresh = true)
+        val sharedPrefs = com.aiquotamonitor.data.local.InMemorySharedPreferences()
+        val store = PreferencesStore(sharedPreferences = sharedPrefs)
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = store,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient()
+        )
+        repository.updateSettings(dualCollectorSettings())
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        assertEquals(ConnectionState.LAN_LIVE, repository.connectionStateFlow.value)
+        assertEquals(
+            "Tailscale must be attempted first, then the signed LAN path",
+            listOf(CollectorAuth.BEARER, CollectorAuth.SIGNED),
+            fakeTailscale.authAttempts
+        )
+        assertEquals(
+            listOf("http://100.115.92.2:8741", "http://192.168.1.20:8741"),
+            fakeTailscale.baseUrlAttempts
+        )
+        assertEquals(CollectorPath.LAN, store.getLastGoodCollectorPath())
+        assertNotNull("LAN live snapshots must be cached like Tailscale live ones", store.getCachedSnapshotJson())
+        assertNull(repository.syncErrorFlow.value)
+    }
+
+    @Test
+    fun testNextRefreshTriesLastGoodLanPathFirst() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailRefresh = true)
+        preferencesStore.saveLastGoodCollectorPath(CollectorPath.LAN)
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient()
+        )
+        repository.updateSettings(dualCollectorSettings())
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        assertEquals(ConnectionState.LAN_LIVE, repository.connectionStateFlow.value)
+        assertEquals(
+            "The last-good LAN path must be attempted before Tailscale",
+            listOf(CollectorAuth.SIGNED),
+            fakeTailscale.authAttempts
+        )
+        assertEquals(CollectorPath.LAN, preferencesStore.getLastGoodCollectorPath())
+    }
+
+    @Test
+    fun testBothCollectorPathsFailFallsBackToGist() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailRefresh = true, shouldFailSigned = true)
+        val fakeGist = FakeGistClient(
+            mockSnapshot = SeedData.createSeedSnapshot().copy(host = "gist-cloud-relay")
+        )
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = fakeGist
+        )
+        repository.updateSettings(
+            dualCollectorSettings().copy(
+                gistId = "gist_abc123",
+                gistAesKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+        )
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        assertEquals(
+            "Every collector path must be attempted before the relay",
+            listOf(CollectorAuth.BEARER, CollectorAuth.SIGNED),
+            fakeTailscale.authAttempts
+        )
+        assertTrue("Gist relay must run only after all collector paths fail", fakeGist.fetchCalled)
+        assertEquals(ConnectionState.CLOUD_RELAY_SYNCED, repository.connectionStateFlow.value)
+        assertEquals("gist-cloud-relay", repository.snapshotFlow.value.host)
+        assertNull(repository.syncErrorFlow.value)
+    }
+
+    @Test
+    fun testForceTailscaleWithBothCollectorPathsFailingNeverUsesGist() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailRefresh = true, shouldFailSigned = true)
+        val fakeGist = FakeGistClient()
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = fakeGist
+        )
+        repository.updateSettings(
+            dualCollectorSettings().copy(
+                gistId = "gist_abc123",
+                gistAesKey = "key_123"
+            )
+        )
+
+        val result = repository.refresh(forceTailscale = true, isManual = true)
+
+        assertTrue(result.isFailure)
+        assertFalse("forceTailscale keeps collector-only semantics", fakeGist.fetchCalled)
+        assertEquals(ConnectionState.OFFLINE, repository.connectionStateFlow.value)
+        val error = repository.syncErrorFlow.value
+        assertNotNull(error)
+        assertTrue(error!!.contains("Tailscale unreachable"))
+        assertTrue(error.contains("LAN unreachable"))
+    }
+
+    @Test
+    fun testAllCollectorAndRelayFailuresNameEveryPath() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailRefresh = true, shouldFailSigned = true)
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient(shouldFail = true)
+        )
+        repository.updateSettings(
+            dualCollectorSettings().copy(gistId = "gist_abc123", gistAesKey = "key_123")
+        )
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        val error = repository.syncErrorFlow.value
+        assertNotNull(error)
+        assertTrue(error!!.contains("Tailscale unreachable"))
+        assertTrue(error.contains("LAN unreachable"))
+        assertTrue(error.contains("Cloud relay failed"))
+    }
+
+    @Test
+    fun testRefreshForWidgetFallsBackToLan() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailFetch = true)
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient()
+        )
+        repository.updateSettings(dualCollectorSettings())
+
+        val result = repository.refreshForWidget()
+
+        assertTrue(result.isSuccess)
+        assertEquals(ConnectionState.LAN_LIVE, repository.connectionStateFlow.value)
+        assertEquals(
+            "The Glance widget shares the repository selector",
+            listOf(CollectorAuth.BEARER, CollectorAuth.SIGNED),
+            fakeTailscale.authAttempts
+        )
+        assertEquals(CollectorPath.LAN, preferencesStore.getLastGoodCollectorPath())
+    }
+
+    @Test
+    fun testLanOnlySettingsCountAsUsableTransportAndReachLan() = runTest {
+        val fakeTailscale = FakeTailscaleClient()
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient()
+        )
+        val lanOnly = SyncSettings(lanUrl = "http://192.168.1.20:8741", tailscaleToken = "test_token")
+        repository.updateSettings(lanOnly)
+
+        assertTrue(lanOnly.hasUsableTransport)
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        assertEquals(listOf(CollectorAuth.SIGNED), fakeTailscale.authAttempts)
+        assertEquals(ConnectionState.LAN_LIVE, repository.connectionStateFlow.value)
+    }
+
+    @Test
+    fun testPrimeGrokFallsBackToLanAndActiveHoursUseLan() = runTest {
+        val fakeTailscale = FakeTailscaleClient(shouldFailPrime = true)
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient()
+        )
+        repository.updateSettings(dualCollectorSettings())
+
+        assertTrue(repository.primeGrok().isSuccess)
+        assertEquals(
+            "A failed Tailscale prime must retry over the signed LAN path",
+            listOf(CollectorAuth.BEARER, CollectorAuth.SIGNED),
+            fakeTailscale.authAttempts
+        )
+
+        fakeTailscale.authAttempts.clear()
+        assertTrue(repository.updateActiveHours("09:00", "21:00").isSuccess)
+        assertEquals(
+            "Active-hours writes use the last-good LAN path first",
+            listOf(CollectorAuth.SIGNED),
+            fakeTailscale.authAttempts
+        )
+        assertEquals(ConnectionState.LAN_LIVE, repository.connectionStateFlow.value)
+    }
+
+    @Test
+    fun testSaveSettingsAndTestConnectionPersistLanUrl() = runTest {
+        val fakeTailscale = FakeTailscaleClient()
+        val sharedPrefs = com.aiquotamonitor.data.local.InMemorySharedPreferences()
+        val store = PreferencesStore(sharedPreferences = sharedPrefs)
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = store,
+            tailscaleClient = fakeTailscale,
+            gistClient = FakeGistClient()
+        )
+
+        assertTrue(repository.saveSettings(dualCollectorSettings()).isSuccess)
+        assertEquals("http://192.168.1.20:8741", repository.settingsFlow.value.lanUrl)
+
+        val restarted = PreferencesStore(sharedPreferences = sharedPrefs)
+        assertEquals("http://192.168.1.20:8741", restarted.settingsFlow.value.lanUrl)
+
+        val probe = repository.testConnection(
+            SyncSettings(
+                tailscaleUrl = "http://100.64.0.1:8741",
+                lanUrl = "http://10.0.0.5:8741",
+                tailscaleToken = "test_token"
+            )
+        )
+        assertTrue(probe.isSuccess)
+        assertEquals("http://10.0.0.5:8741", repository.settingsFlow.value.lanUrl)
+        assertEquals(CollectorPath.TAILSCALE, store.getLastGoodCollectorPath())
     }
 }
