@@ -16,6 +16,14 @@ TARGET_DEVICE=""
 TARGET_MODE=""
 SCREENSHOT_PATH=""
 
+set_target_mode() {
+  if [[ -n "$TARGET_MODE" ]]; then
+    echo "ERROR: Pass exactly one target; got --$TARGET_MODE and --$1." >&2
+    exit 2
+  fi
+  TARGET_MODE="$1"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --wireless)
@@ -32,16 +40,16 @@ while [[ $# -gt 0 ]]; do
       ;;
     --device|-s)
       [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: $1 needs a serial." >&2; exit 2; }
-      TARGET_MODE="device"
+      set_target_mode device
       TARGET_DEVICE="$2"
       shift 2
       ;;
     --emulator)
-      TARGET_MODE="emulator"
+      set_target_mode emulator
       shift
       ;;
     --phone)
-      TARGET_MODE="phone"
+      set_target_mode phone
       shift
       ;;
     --screenshot)
@@ -74,6 +82,21 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -z "$TARGET_MODE" ]]; then
+  echo "ERROR: No target given. Pass exactly one of --phone, --emulator or --device <serial>." >&2
+  echo "The script never picks a device on its own: when the emulator exits, the owner's phone" >&2
+  echo "may be the only attached device, and an implicit choice would deploy to it." >&2
+  exit 2
+fi
+
+attached_devices() {
+  adb devices | awk 'NR > 1 && $2 == "device" { print $1 }'
+}
+
+phone_attached() {
+  attached_devices | grep -qvE '^emulator-[0-9]+$'
+}
 
 # Detect an expired Wireless ADB TLS pairing: the endpoint still accepts TCP (so it
 # looks "reachable"), but the device no longer trusts this Mac's ADB key and adb
@@ -160,12 +183,12 @@ PY
     for ep in $endpoints; do
       echo "==> Connecting to discovered Wireless ADB endpoint ($ep)..."
       adb connect "$ep" >/dev/null 2>&1 || true
-      if adb devices | grep -qE '[[:space:]]device$'; then
+      if phone_attached; then
         break
       fi
     done
   fi
-  if ! adb devices | grep -qE '[[:space:]]device$'; then
+  if ! phone_attached; then
     warn_if_wireless_tls_pairing_expired "${ep:-}"
   fi
 }
@@ -187,17 +210,6 @@ if [[ "$WIRELESS_PAIR" -eq 1 ]]; then
     auto_connect_wireless_adb || true
   fi
 fi
-
-if [[ -z "$TARGET_MODE" ]]; then
-  echo "ERROR: No target given. Pass exactly one of --phone, --emulator or --device <serial>." >&2
-  echo "The script never picks a device on its own: when the emulator exits, the owner's phone" >&2
-  echo "may be the only attached device, and an implicit choice would deploy to it." >&2
-  exit 2
-fi
-
-attached_devices() {
-  adb devices | awk 'NR > 1 && $2 == "device" { print $1 }'
-}
 
 # collect <grep -E|-vE> : fill CANDIDATES with attached serials that match / do not match emulator-N.
 collect() {

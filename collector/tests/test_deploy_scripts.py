@@ -71,6 +71,9 @@ class _DeployFixture(unittest.TestCase):
         tools = os.path.join(root, "sdk", "platform-tools")
         os.makedirs(tools)
         _write_exec(os.path.join(tools, "adb"), ADB_STUB)
+        # Keep wireless discovery hermetic on macOS: the script puts platform-tools first
+        # on PATH, so this stub shadows /usr/bin/dns-sd and finds no phone.
+        _write_exec(os.path.join(tools, "dns-sd"), "#!/usr/bin/env bash\nexit 1\n")
         self.gradle_log = os.path.join(root, "gradle.log")
         self.gradlew = os.path.join(root, "gradlew")
         _write_exec(self.gradlew, f'#!/usr/bin/env bash\necho "$*" >> "{self.gradle_log}"\n')
@@ -174,6 +177,32 @@ class DeployTargetingTest(_DeployFixture):
         result = self._deploy("--phone", STUB_DEVICES=f"emulator-5554 {self.PHONE}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self._installed_on(), [self.PHONE])
+
+    def test_two_target_flags_are_refused(self):
+        result = self._deploy("--emulator", "--phone", STUB_DEVICES="emulator-5554")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("exactly one target", result.stderr)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_wireless_without_target_fails_before_prompting(self):
+        result = subprocess.run(
+            ["bash", DEPLOY, "--wireless"], env={**self.env, "STUB_DEVICES": ""},
+            input="", capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Wireless ADB Setup", result.stdout)
+
+    def test_phone_discovery_is_not_satisfied_by_an_attached_emulator(self):
+        # A running emulator must not count as "the phone connected": the expired-pairing
+        # diagnostic still has to fire when only the emulator answers.
+        tmpdir = os.path.join(self.tmp.name, "t")
+        os.makedirs(tmpdir)
+        with open(os.path.join(tmpdir, f"adb.{os.getuid()}.log"), "w", encoding="utf-8") as fh:
+            fh.write("SSLV3_ALERT_CERTIFICATE_UNKNOWN\n")
+        result = self._deploy("--phone", STUB_DEVICES="emulator-5554", TMPDIR=tmpdir + "/")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pairing expired", result.stdout)
+        self.assertEqual(self._installed_on(), [])
 
     def test_two_emulators_are_ambiguous(self):
         result = self._deploy("--emulator", STUB_DEVICES="emulator-5554 emulator-5556")

@@ -181,7 +181,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
      ```bash
      adb devices -l
      ```
-   *(Tip: You can also run `./scripts/deploy-pixel8pro.sh --wireless` for an interactive prompt that pairs, connects, installs, and launches the app in one go.)*
+   *(Tip: You can also run `./scripts/deploy-pixel8pro.sh --phone --wireless` for an interactive prompt that pairs, connects, installs, and launches the app in one go.)*
    *If `adb devices` stays empty while the phone is reachable over Tailscale/LAN, `./scripts/deploy-pixel8pro.sh` checks `${TMPDIR%/}/adb.$(id -u).log` for `SSLV3_ALERT_CERTIFICATE_UNKNOWN` and tells you the pairing expired — redo the 6-digit `adb pair` step above.*
 
 #### Option B: Connect via USB-C Cable
