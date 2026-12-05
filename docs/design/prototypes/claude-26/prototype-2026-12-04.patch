@@ -1,0 +1,414 @@
+diff --git a/app/src/main/java/com/aiquotamonitor/data/local/SeedData.kt b/app/src/main/java/com/aiquotamonitor/data/local/SeedData.kt
+index 83f843a..e1e3b56 100644
+--- a/app/src/main/java/com/aiquotamonitor/data/local/SeedData.kt
++++ b/app/src/main/java/com/aiquotamonitor/data/local/SeedData.kt
+@@ -85,7 +85,7 @@ object SeedData {
+                 QuotaBucket(
+                     id = "3p-5h",
+                     group = "Claude and GPT models",
+-                    label = "Claude & GPT 5h Rolling",
++                    label = "AGY 3P 5h Rolling",
+                     windowType = "rolling",
+                     windowDurationHours = 5,
+                     remainingPercent = 100.0,
+@@ -100,7 +100,7 @@ object SeedData {
+                 QuotaBucket(
+                     id = "3p-weekly",
+                     group = "Claude and GPT models",
+-                    label = "Claude & GPT Weekly",
++                    label = "AGY 3P Weekly",
+                     windowType = "weekly",
+                     windowDurationHours = 168,
+                     remainingPercent = 41.7,
+@@ -274,7 +274,34 @@ object SeedData {
+                 lastPrimedAt = now.minus(2, ChronoUnit.HOURS).toString()
+             ),
+             orcaRoles = orcaRoles,
+-            providers = listOf(agyProvider, openCodeProvider, grokProvider),
++            providers = listOf(agyProvider, openCodeProvider, grokProvider, ProviderQuota(
++                id = "claude",
++                displayName = "Claude",
++                subtitle = "5h Session & Weekly",
++                status = "ok",
++                buckets = listOf(
++                    QuotaBucket(
++                        id = "claude-5h", group = "Claude", label = "Claude 5h Rolling",
++                        windowType = "rolling", windowDurationHours = 5,
++                        remainingPercent = 58.0, usedPercent = 42.0,
++                        resetsAt = now.plus(1, ChronoUnit.HOURS).plus(52, ChronoUnit.MINUTES).toString(),
++                        elapsedPercent = 62.0, paceDeltaPercent = -20.0, burnRatePerHour = 13.5,
++                        projectedRemainingAtReset = 33.0, status = "healthy"
++                    ),
++                    QuotaBucket(
++                        id = "claude-weekly", group = "Claude", label = "Claude Weekly",
++                        windowType = "weekly", windowDurationHours = 168,
++                        remainingPercent = 71.0, usedPercent = 29.0,
++                        resetsAt = now.plus(3, ChronoUnit.DAYS).plus(9, ChronoUnit.HOURS).toString(),
++                        elapsedPercent = 52.0, paceDeltaPercent = -23.0, burnRatePerHour = 0.33,
++                        projectedRemainingAtReset = 44.0, status = "healthy",
++                        productBreakdown = listOf(
++                            ProductUsageBreakdown(product = "opus", label = "Opus", usagePercent = 24.0),
++                            ProductUsageBreakdown(product = "sonnet", label = "Sonnet", usagePercent = 11.0)
++                        )
++                    )
++                )
++            )),
+             history = historyPoints,
+             activity = buildSeedActivity(now)
+         )
+@@ -313,7 +340,7 @@ object SeedData {
+         ActivityBin(
+             startAt = binStart.toString(),
+             endAt = binStart.plus(step).toString(),
+-            deltas = body.deltas,
++            deltas = if (index % 3 != 0) body.deltas + ("claude-5h" to (2.0 + (index * 7) % 6)) else body.deltas,
+             wallHits = body.wallHits,
+             resets = body.resets
+         )
+diff --git a/app/src/main/java/com/aiquotamonitor/domain/calculator/ActivityAggregator.kt b/app/src/main/java/com/aiquotamonitor/domain/calculator/ActivityAggregator.kt
+index 803085a..cee92ea 100644
+--- a/app/src/main/java/com/aiquotamonitor/domain/calculator/ActivityAggregator.kt
++++ b/app/src/main/java/com/aiquotamonitor/domain/calculator/ActivityAggregator.kt
+@@ -23,10 +23,12 @@ data class ActivityCell(
+     val agyDelta: Double,
+     val openCodeDelta: Double,
+     val grokDelta: Double,
++    val claudeDelta: Double = 0.0,
+     val intensityLevel: Int,
+     val agyDots: Int,
+     val openCodeDots: Int,
+     val grokDots: Int,
++    val claudeDots: Int = 0,
+     val hasWallHit: Boolean,
+     val hasReset: Boolean,
+     val dominantProviderId: String?
+@@ -141,6 +143,7 @@ object ActivityAggregator {
+         var agyDelta = 0.0
+         var openCodeDelta = 0.0
+         var grokDelta = 0.0
++        var claudeDelta = 0.0
+ 
+         bin.deltas.forEach { (bucketId, delta) ->
+             if (bucketId !in relevantBucketIds || delta <= 0.0) return@forEach
+@@ -148,10 +151,11 @@ object ActivityAggregator {
+                 "agy" -> agyDelta += delta
+                 "opencode" -> openCodeDelta += delta
+                 "grok" -> grokDelta += delta
++                "claude" -> claudeDelta += delta
+             }
+         }
+ 
+-        val totalDelta = agyDelta + openCodeDelta + grokDelta
++        val totalDelta = agyDelta + openCodeDelta + grokDelta + claudeDelta
+         val hasWallHit = bin.wallHits.any { it in relevantBucketIds }
+         val hasReset = bin.resets.any { it in relevantBucketIds }
+ 
+@@ -167,13 +171,14 @@ object ActivityAggregator {
+             agyDelta = roundToTenth(agyDelta),
+             openCodeDelta = roundToTenth(openCodeDelta),
+             grokDelta = roundToTenth(grokDelta),
++            claudeDelta = roundToTenth(claudeDelta),
+             intensityLevel = 0,
+             agyDots = 0,
+             openCodeDots = 0,
+             grokDots = 0,
+             hasWallHit = hasWallHit,
+             hasReset = hasReset,
+-            dominantProviderId = dominantProvider(agyDelta, openCodeDelta, grokDelta)
++            dominantProviderId = dominantProvider(agyDelta, openCodeDelta, grokDelta, claudeDelta)
+         )
+     }
+ 
+@@ -192,13 +197,15 @@ object ActivityAggregator {
+             agy = cell.agyDelta,
+             openCode = cell.openCodeDelta,
+             grok = cell.grokDelta,
++            claude = cell.claudeDelta,
+             peak = peakDelta
+         )
+         return cell.copy(
+             intensityLevel = level,
+             agyDots = dots[0],
+             openCodeDots = dots[1],
+-            grokDots = dots[2]
++            grokDots = dots[2],
++            claudeDots = dots[3]
+         )
+     }
+ 
+@@ -207,12 +214,13 @@ object ActivityAggregator {
+      * receives dots when it burned something in the bin, and the busiest
+      * provider always keeps at least one.
+      */
+-    private fun providerDots(agy: Double, openCode: Double, grok: Double, peak: Double): IntArray {
+-        if (peak <= 0.0) return intArrayOf(0, 0, 0)
++    private fun providerDots(agy: Double, openCode: Double, grok: Double, claude: Double, peak: Double): IntArray {
++        if (peak <= 0.0) return intArrayOf(0, 0, 0, 0)
+         val dots = intArrayOf(
+             dotsFor(agy, peak),
+             dotsFor(openCode, peak),
+-            dotsFor(grok, peak)
++            dotsFor(grok, peak),
++            dotsFor(claude, peak)
+         )
+         while (dots.sum() > MAX_LED_DOTS) {
+             val largest = dots.indices.maxByOrNull { dots[it] } ?: break
+@@ -227,11 +235,12 @@ object ActivityAggregator {
+         return max(1, ((value / peak) * MAX_LED_DOTS).roundToInt())
+     }
+ 
+-    private fun dominantProvider(agy: Double, openCode: Double, grok: Double): String? {
++    private fun dominantProvider(agy: Double, openCode: Double, grok: Double, claude: Double = 0.0): String? {
+         val ranked = listOf(
+             "agy" to agy,
+             "opencode" to openCode,
+-            "grok" to grok
++            "grok" to grok,
++            "claude" to claude
+         ).filter { it.second > 0.0 }
+         if (ranked.isEmpty()) return null
+         return ranked.maxByOrNull { it.second }?.first
+diff --git a/app/src/main/java/com/aiquotamonitor/domain/model/QuotaBucket.kt b/app/src/main/java/com/aiquotamonitor/domain/model/QuotaBucket.kt
+index b104eca..f449d8f 100644
+--- a/app/src/main/java/com/aiquotamonitor/domain/model/QuotaBucket.kt
++++ b/app/src/main/java/com/aiquotamonitor/domain/model/QuotaBucket.kt
+@@ -107,6 +107,7 @@ data class QuotaBucket(
+         "opencode-rolling", "opencode-weekly", "opencode-monthly" -> "OPENCODE"
+         "grok-weekly-credits" -> "GROK"
+         "grok-bot-weekly" -> "GROK BOT"
++        "claude-5h", "claude-weekly" -> "CLAUDE"
+         else -> when {
+             id.startsWith("gemini") || id.startsWith("3p") -> "AGY"
+             id.startsWith("opencode") -> "OPENCODE"
+@@ -124,8 +125,9 @@ data class QuotaBucket(
+         "3p-weekly",
+         "opencode-weekly",
+         "grok-weekly-credits",
+-        "grok-bot-weekly" -> "7d Wk"
+-        "gemini-5h", "3p-5h", "opencode-rolling" -> "5h Roll"
++        "grok-bot-weekly",
++        "claude-weekly" -> "7d Wk"
++        "gemini-5h", "3p-5h", "opencode-rolling", "claude-5h" -> "5h Roll"
+         "opencode-monthly" -> "30d Mo"
+         else -> "${windowDurationHours}h"
+     }
+@@ -137,8 +139,10 @@ data class QuotaBucket(
+         "gemini-argon-wtu-weekly" -> "Argon Weekly"
+         "gemini-5h" -> "Gemini 5h Roll"
+         "gemini-weekly" -> "Gemini Weekly"
+-        "3p-5h" -> "Claude/GPT 5h"
+-        "3p-weekly" -> "Claude/GPT 7d"
++        "3p-5h" -> "AGY 3P 5h"
++        "3p-weekly" -> "AGY 3P 7d"
++        "claude-5h" -> "Claude 5h Roll"
++        "claude-weekly" -> "Claude Weekly"
+         "opencode-rolling" -> "5-Hour Rolling"
+         "opencode-weekly" -> "Weekly Pool"
+         "opencode-monthly" -> "Monthly Pool"
+diff --git a/app/src/main/java/com/aiquotamonitor/domain/model/QuotaSnapshot.kt b/app/src/main/java/com/aiquotamonitor/domain/model/QuotaSnapshot.kt
+index bead32f..a4c1ec9 100644
+--- a/app/src/main/java/com/aiquotamonitor/domain/model/QuotaSnapshot.kt
++++ b/app/src/main/java/com/aiquotamonitor/domain/model/QuotaSnapshot.kt
+@@ -421,13 +421,15 @@ data class QuotaSnapshot(
+         "agy" -> 0
+         "opencode_go", "opencode" -> 1
+         "grok" -> 2
+-        else -> 3
++        "claude" -> 3
++        else -> 4
+     }
+ 
+     private fun providerGroupTitle(provider: ProviderQuota): String = when (provider.id.lowercase()) {
+         "agy" -> "ANTIGRAVITY"
+         "opencode_go", "opencode" -> "OPENCODE GO"
+         "grok" -> "GROK"
++        "claude" -> "CLAUDE"
+         else -> provider.displayName.uppercase().ifBlank { provider.id.uppercase() }
+     }
+ 
+@@ -443,6 +445,7 @@ data class QuotaSnapshot(
+         "agy" -> listOf("gemini-argon-wtu-weekly", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")
+         "opencode_go", "opencode" -> listOf("opencode-rolling", "opencode-weekly", "opencode-monthly")
+         "grok" -> listOf("grok-weekly-credits")
++        "claude" -> listOf("claude-5h", "claude-weekly")
+         else -> emptyList()
+     }
+ 
+@@ -515,6 +518,7 @@ data class QuotaSnapshot(
+             "agy" -> "AGY"
+             "opencode", "opencode_go" -> "OPENCODE"
+             "grok" -> "GROK"
++            "claude" -> "CLAUDE"
+             else -> provider?.id?.uppercase() ?: "QUOTA"
+         }
+     }
+diff --git a/app/src/main/java/com/aiquotamonitor/ui/components/ActivityBoardCard.kt b/app/src/main/java/com/aiquotamonitor/ui/components/ActivityBoardCard.kt
+index 73e8f4d..323fc4a 100644
+--- a/app/src/main/java/com/aiquotamonitor/ui/components/ActivityBoardCard.kt
++++ b/app/src/main/java/com/aiquotamonitor/ui/components/ActivityBoardCard.kt
+@@ -343,6 +343,7 @@ private fun ledCallout(cell: ActivityCell): String {
+         if (cell.agyDelta > 0.0) add("AGY -${cell.agyDelta.roundToInt()}%")
+         if (cell.openCodeDelta > 0.0) add("OC -${cell.openCodeDelta.roundToInt()}%")
+         if (cell.grokDelta > 0.0) add("GRK -${cell.grokDelta.roundToInt()}%")
++        if (cell.claudeDelta > 0.0) add("CL -${cell.claudeDelta.roundToInt()}%")
+     }
+     val range = timeRangeLabel(cell)
+     val body = if (parts.isEmpty()) "no burn" else parts.joinToString(" · ")
+@@ -412,10 +413,11 @@ private fun LedSpectrum(
+                 val provider = selectedProviderId ?: cell.dominantProviderId
+                 val hue = providerHue(provider)
+                 val litCount = when {
+-                    selectedProviderId == null -> cell.agyDots + cell.openCodeDots + cell.grokDots
++                    selectedProviderId == null -> cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
+                     selectedProviderId == "agy" -> cell.agyDots
+                     selectedProviderId == "opencode" -> cell.openCodeDots
+                     selectedProviderId == "grok" -> cell.grokDots
++                    selectedProviderId == "claude" -> cell.claudeDots
+                     else -> cell.agyDots + cell.openCodeDots + cell.grokDots
+                 }.coerceIn(0, DOT_ROWS)
+ 
+@@ -455,6 +457,14 @@ private fun LedSpectrum(
+                         count = cell.grokDots,
+                         color = QuotaEmerald
+                     )
++                    drawProviderStack(
++                        centerX = centerX,
++                        rowHeight = rowHeight,
++                        dotRadius = dotRadius,
++                        startRow = cell.agyDots + cell.openCodeDots + cell.grokDots,
++                        count = cell.claudeDots,
++                        color = ChronoClaude
++                    )
+                 } else {
+                     drawProviderStack(
+                         centerX = centerX,
+diff --git a/app/src/main/java/com/aiquotamonitor/ui/components/GlancePreviewCard.kt b/app/src/main/java/com/aiquotamonitor/ui/components/GlancePreviewCard.kt
+index bb0319f..1b90fce 100644
+--- a/app/src/main/java/com/aiquotamonitor/ui/components/GlancePreviewCard.kt
++++ b/app/src/main/java/com/aiquotamonitor/ui/components/GlancePreviewCard.kt
+@@ -416,6 +416,7 @@ private fun WideProviderColumnPreview(
+         "agy" -> Color(0xFF38BDF8)
+         "opencode", "opencode_go" -> Color(0xFFA78BFA)
+         "grok" -> EMERALD
++        "claude" -> Color(0xFFF472B6)
+         else -> SLATE
+     }
+ 
+diff --git a/app/src/main/java/com/aiquotamonitor/ui/components/QuotaChronographCard.kt b/app/src/main/java/com/aiquotamonitor/ui/components/QuotaChronographCard.kt
+index 958a489..019bc38 100644
+--- a/app/src/main/java/com/aiquotamonitor/ui/components/QuotaChronographCard.kt
++++ b/app/src/main/java/com/aiquotamonitor/ui/components/QuotaChronographCard.kt
+@@ -54,11 +54,13 @@ internal val ChronoAgy = Color(0xFF38BDF8)
+ internal val ChronoOpenCode = Color(0xFFA78BFA)
+ internal val ChronoGrok = Color(0xFF5CE196)
+ internal val LedAgy = Color(0xFF22D3EE)
++internal val ChronoClaude = Color(0xFFF472B6)
+ 
+ internal fun providerHue(providerId: String?): Color = when (providerId) {
+     "agy" -> ChronoAgy
+     "opencode", "opencode_go" -> ChronoOpenCode
+     "grok" -> ChronoGrok
++    "claude" -> ChronoClaude
+     else -> Color(0xFF94A3B8)
+ }
+ 
+@@ -66,6 +68,7 @@ internal fun providerShortLabel(providerId: String?): String = when (providerId)
+     "agy" -> "AGY"
+     "opencode", "opencode_go" -> "OpenCode"
+     "grok" -> "Grok"
++    "claude" -> "Claude"
+     else -> "All"
+ }
+ 
+@@ -73,6 +76,7 @@ internal fun providerWedgeLabel(providerId: String?): String = when (providerId)
+     "agy" -> "AGY"
+     "opencode", "opencode_go" -> "OPENCODE"
+     "grok" -> "GROK"
++    "claude" -> "CLAUDE"
+     else -> "ALL PROVIDERS"
+ }
+ 
+@@ -387,6 +391,13 @@ fun QuotaChronographCard(
+                 modifier = Modifier.weight(1f),
+                 onClick = { onSelectProvider(if (selectedProvider == "grok") null else "grok") }
+             )
++            LegendPill(
++                label = "Claude",
++                color = ChronoClaude,
++                selected = selectedProvider == "claude",
++                modifier = Modifier.weight(1f),
++                onClick = { onSelectProvider(if (selectedProvider == "claude") null else "claude") }
++            )
+             LegendPill(
+                 label = "All",
+                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+diff --git a/app/src/main/java/com/aiquotamonitor/ui/components/SelectedPoolStrip.kt b/app/src/main/java/com/aiquotamonitor/ui/components/SelectedPoolStrip.kt
+index 35c3a9b..191464a 100644
+--- a/app/src/main/java/com/aiquotamonitor/ui/components/SelectedPoolStrip.kt
++++ b/app/src/main/java/com/aiquotamonitor/ui/components/SelectedPoolStrip.kt
+@@ -148,7 +148,8 @@ fun SelectedPoolStrip(
+         return
+     }
+ 
+-    if (providerId == "grok" && selectedBucket.productBreakdown.isNotEmpty()) {
++    if ((providerId == "grok" || providerId == "claude") && selectedBucket.productBreakdown.isNotEmpty()) {
++        val isClaude = providerId == "claude"
+         val displayPercent = selectedBucket.displayPercent(polarity).roundToInt()
+         Column(
+             modifier = baseModifier.clickable { onOpenDetails(selectedBucket) },
+@@ -160,14 +161,14 @@ fun SelectedPoolStrip(
+                 verticalAlignment = Alignment.CenterVertically
+             ) {
+                 Text(
+-                    text = "Grok Weekly · $displayPercent% ${polarityLabel(polarity)}",
++                    text = "${if (isClaude) "Claude 7d" else "Grok Weekly"} · $displayPercent% ${polarityLabel(polarity)}",
+                     style = MaterialTheme.typography.titleSmall,
+                     color = MaterialTheme.colorScheme.onSurface,
+                     fontWeight = FontWeight.Bold,
+                     maxLines = 1,
+                     overflow = TextOverflow.Ellipsis
+                 )
+-                PrimeButton(
++                if (!isClaude) PrimeButton(
+                     label = "⚡ Prime · ${grokLeaseLabel(snapshot)}",
+                     isPriming = isPriming,
+                     onPrime = onPrime
+@@ -181,7 +182,7 @@ fun SelectedPoolStrip(
+                     .clip(RoundedCornerShape(5.dp))
+                     .background(MaterialTheme.colorScheme.surfaceContainer)
+             ) {
+-                val colors = listOf(ChronoGrok, Color(0xFF3DDC97), QuotaCyan, QuotaAmber)
++                val colors = if (isClaude) listOf(ChronoClaude, Color(0xFFF9A8D4)) else listOf(ChronoGrok, Color(0xFF3DDC97), QuotaCyan, QuotaAmber)
+                 selectedBucket.productBreakdown.forEachIndexed { index, product ->
+                     val weight = product.usagePercent.toFloat().coerceAtLeast(0.5f)
+                     Box(
+@@ -204,7 +205,7 @@ fun SelectedPoolStrip(
+                 overflow = TextOverflow.Ellipsis
+             )
+             Text(
+-                text = "Unified credits · resets in ${selectedBucket.formatResetCountdown(nowEpochMs)}",
++                text = "${if (isClaude) "Per-model weekly limits" else "Unified credits"} · resets in ${selectedBucket.formatResetCountdown(nowEpochMs)}",
+                 style = MaterialTheme.typography.labelSmall,
+                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                 fontSize = 9.sp
+@@ -357,7 +358,7 @@ private fun grokLeaseLabel(snapshot: QuotaSnapshot): String {
+ private fun siblingContext(bucket: QuotaBucket): String = when (bucket.id) {
+     "gemini-argon-wtu-weekly" -> "Planner · Gemini 4 Argon"
+     "gemini-5h", "gemini-weekly" -> "Gemini Pool (Neon·Hyd·3.8)"
+-    "3p-5h", "3p-weekly" -> "Standby · Claude & GPT 3P"
++    "3p-5h", "3p-weekly" -> "Standby · AGY 3P (Claude & GPT)"
+     "opencode-rolling", "opencode-weekly", "opencode-monthly" -> "Builder · OpenCode Go"
+     "grok-weekly-credits" -> "Reviewer · Unified credits"
+     else -> bucket.group
+diff --git a/app/src/main/java/com/aiquotamonitor/widget/QuotaWideWidget.kt b/app/src/main/java/com/aiquotamonitor/widget/QuotaWideWidget.kt
+index b853e21..c608944 100644
+--- a/app/src/main/java/com/aiquotamonitor/widget/QuotaWideWidget.kt
++++ b/app/src/main/java/com/aiquotamonitor/widget/QuotaWideWidget.kt
+@@ -181,6 +181,7 @@ private fun ProviderDeckColumn(
+         "agy" -> Color(0xFF38BDF8)
+         "opencode", "opencode_go" -> Color(0xFFA78BFA)
+         "grok" -> Color(0xFF5CE196)
++        "claude" -> Color(0xFFF472B6)
+         else -> Color(0xFF94A3B8)
+     }
+ 

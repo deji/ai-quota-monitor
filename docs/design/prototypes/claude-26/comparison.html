@@ -1,0 +1,79 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude Today vs Proposed</title>
+<style>
+body{margin:0;font-size:14px;line-height:1.45}
+h2{font-size:16px;margin:28px 0 4px}
+.lead{color:var(--muted-foreground);margin:0 0 10px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pair figure{margin:0}
+.pair figcaption{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground);margin-bottom:4px}
+.pair figcaption.new{color:#F472B6}
+.pair img{width:100%;display:block;border-radius:12px;border:1px solid var(--border)}
+.why{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 16px;margin-top:10px}
+.why p{margin:4px 0}
+.k{font-weight:700}
+.q{border-left:3px solid #F472B6;padding-left:10px;margin-top:8px}
+.sw{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.sw span{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 8px;border-radius:8px;background:var(--secondary)}
+.sw i{width:14px;height:14px;border-radius:4px;display:inline-block}
+@media (max-width:520px){.pair{grid-template-columns:1fr}}
+</style></head><body>
+<p class="lead">The left image in each pair is the app as it ships today. The right image is the <b>same build</b> with a synthetic Claude provider added, from a throwaway prototype branch. Nothing new was designed, so every change below follows from a rule the app already uses. Each section lists what changes, what stays, why, and what you need to decide.</p>
+
+<h2>0 · Claude's colour</h2>
+<div class="why">
+<p>Each provider has one hue, shown on the outer ring, chip dot, LED dots, quilt and widget column title. Fill colour separately means health: green is healthy, amber is a warning and coral is a wall hit.</p>
+<div class="sw"><span><i style="background:#38BDF8"></i>AGY</span><span><i style="background:#A78BFA"></i>OpenCode</span><span><i style="background:#5CE196"></i>Grok = healthy</span><span><i style="background:#FFB951"></i>amber = warning</span><span><i style="background:#FFB4AB"></i>coral = wall hit</span><span style="outline:2px solid #F472B6"><i style="background:#F472B6"></i>Claude (proposed)</span></div>
+<p class="q"><span class="k">Why pink #F472B6 and not Anthropic orange?</span> Orange or clay would look like the amber warning and the coral wall-hit cap that sit on the same LED columns and wedges. Pink is the only hue on these surfaces that nothing else uses. <span class="k">Decide:</span> pink, or a brand clay colour despite that clash?</p>
+</div>
+
+<h2>1 · Chronograph and provider chips</h2>
+<div class="pair"><figure><figcaption>Today</figcaption><img src="img/a_chrono.png"></figure>
+<figure><figcaption class="new">With Claude</figcaption><img src="img/b_chrono.png"></figure></div>
+<div class="why">
+<p><span class="k">Changes:</span> two wedges (Claude 5h and Claude 7d) join the end of the ring after Grok, under a pink outer arc. The ring goes from 7 slots to 9, so every wedge is a little shorter. A fifth chip, <i>Claude</i>, sits before <i>All</i>, and the centre reads 9/9.</p>
+<p><span class="k">Stays:</span> one wedge per visible pool, fill colour for health, outer arc for provider, chip and centre-tap behaviour, and the same fixed order the wide widget uses.</p>
+<p class="q"><span class="k">Side effect:</span> "Next reset" now usually names <i>CLAUDE</i>, because its 5h window resets more often than anything else does. <span class="k">Decide:</span> keep the soonest reset of any kind, or leave rolling 5h windows out of that caption?</p>
+</div>
+
+<h2>2 · Strip under the ring</h2>
+<div class="pair"><figure><figcaption>Today · Grok selected</figcaption><img src="img/a_strip.png"></figure>
+<figure><figcaption class="new">Claude selected (7d tightest)</figcaption><img src="img/b_strip7.png"></figure></div>
+<div class="pair" style="margin-top:10px"><figure><figcaption>Today · All</figcaption><img src="img/a_tight.png"></figure>
+<figure><figcaption class="new">Claude selected (5h tightest)</figcaption><img src="img/b_strip5.png"></figure></div>
+<div class="why">
+<p><span class="k">Changes:</span> nothing new for 5h; it uses the same pool card OpenCode gets. Claude 7d reuses Grok's breakdown strip, minus the Prime button.</p>
+<p><span class="k">Stays:</span> the "Tightest Pools" rule. Claude only appears there when it's one of the two tightest pools.</p>
+<p class="q"><span class="k">Problem I found:</span> Grok's bar splits one shared pool, so its products add up. Claude's Opus and Sonnet limits are <i>separate caps</i>, but the reused bar stacks them anyway: 24% + 11% fill the whole width, which reads as "full". <span class="k">Decide:</span> I recommend two thin bars, each measured out of its own 100%, in place of one stacked bar.</p>
+</div>
+
+<h2>3 · Activity Board</h2>
+<div class="pair"><figure><figcaption>Today · LED 24h</figcaption><img src="img/t_led.png"></figure>
+<figure><figcaption class="new">With Claude · LED 24h</figcaption><img src="img/b_led.png"></figure></div>
+<div class="pair" style="margin-top:10px"><figure><figcaption class="new">With Claude · Quilt (All, 24h)</figcaption><img src="img/b_quilt.png"></figure>
+<figure><figcaption class="new">With Claude · Quilt (Claude chip)</figcaption><img src="img/b_cquilt.png"></figure></div>
+<div class="why">
+<p><span class="k">Changes:</span> in LED view, pink dots stack on top of AGY, OpenCode and Grok in each column, and the callout gains <code>CL −7%</code>. In Quilt view, a cell takes the colour of whichever provider burned most, so Claude-heavy hours turn pink. The Claude chip gives a "Claude Activity Quilt" in a pink scale, as the other chips already do for their colours.</p>
+<p><span class="k">Stays:</span> the layout, the LED/Quilt toggle, the 5h/24h/7d/30d ranges, the reset and wall-hit marks, and the legend.</p>
+<p class="q"><span class="k">Trade-off:</span> each column still has 10 dots, now shared by four providers, so a busy column gives each provider fewer dots. The demo data here is deliberately Claude-heavy to show the colour. <span class="k">Decide:</span> keep the 10-dot cap (my recommendation, since it keeps the look you're used to) or make it taller?</p>
+</div>
+
+<h2>4 · Critical Pools widget (2×2)</h2>
+<div class="pair"><figure><figcaption>Today</figcaption><img src="img/t_compact.png"></figure>
+<figure><figcaption class="new">With Claude</figcaption><img src="img/b_compact.png"></figure></div>
+<div class="why">
+<p><span class="k">Changes:</span> the fourth cell switches from <i>AGY GEMINI 99%</i> to <i>CLAUDE 58%</i>. There's no code change. The existing rule (tightest pool per provider first, then backfill) only had three providers, so it padded the fourth cell with a second AGY pool. With four providers, every cell is a different provider.</p>
+<p><span class="k">Stays:</span> the layout, the colours, pin and slot-override behaviour, and the picker. In the picker, "Claude &amp; GPT" becomes "AGY 3P", and "Claude 5h Rolling" and "Claude Weekly" are added.</p>
+<p class="q"><span class="k">Decide:</span> should the picker also get a "Role: Coordinator" chip, for Claude as the Orca coordinator? Today the roles appear only in this picker, not on the dashboard.</p>
+</div>
+
+<h2>5 · Provider Quota Deck (4×3)</h2>
+<div class="pair"><figure><figcaption>Today</figcaption><img src="img/t_wide.png"></figure>
+<figure><figcaption class="new">With Claude</figcaption><img src="img/b_wide.png"></figure></div>
+<div class="why">
+<p><span class="k">Changes:</span> a fourth column follows the existing one-column-per-provider rule. Every column narrows from about ⅓ to ¼ of the width. The pool rows still fit, but Grok's footer gets tight ("OAuth Lease350m").</p>
+<p><span class="k">Stays:</span> the row format (label, %, countdown, bar), the colours and the header.</p>
+<p class="q"><span class="k">Decide:</span> (a) four columns as shown, with Grok's footer shortened to "Lease 350m" (recommended); or (b) keep three columns and stack Claude under Grok. Separately, should Claude's column also list Opus/Sonnet the way Grok lists its products? There's room under the two rows.</p>
+</div>
+</body></html>
