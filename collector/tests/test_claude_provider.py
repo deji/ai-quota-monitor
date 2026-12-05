@@ -329,9 +329,16 @@ class TestClaudeProvider(unittest.TestCase):
                     fh,
                 )
 
-            before_count = len(storage.get_history(limit=100))
+            def claude_reading_count() -> int:
+                # Count raw rows: get_history groups by second and would hide a same-second insert.
+                with storage._get_connection() as conn:
+                    return conn.execute(
+                        "SELECT COUNT(*) FROM readings WHERE bucket_id LIKE 'claude-%'"
+                    ).fetchone()[0]
+
+            before_count = claude_reading_count()
             snapshot_stale = collect_all_quotas(storage=storage, claude_cache_path=cache_path)
-            after_count = len(storage.get_history(limit=100))
+            after_count = claude_reading_count()
             self.assertEqual(before_count, after_count)
             claude_stale_p = next(p for p in snapshot_stale["providers"] if p["id"] == "claude")
             self.assertEqual(claude_stale_p["status"], "stale")
