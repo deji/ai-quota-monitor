@@ -62,15 +62,20 @@ authors the stage comments and closes the issue. Never use `Closes`/`Fixes`/
 ## Deploy
 
 After review is approved and the gates are green, the coordinator lands the
-change and deploys in the same turn: rebuild `./gradlew --no-daemon assembleDebug`
-at final `HEAD` when `app/` changed (the version embeds the merged 4-char SHA),
-restart the collector LaunchAgent
-(`launchctl kickstart -k "gui/$(id -u)/com.aiquotamonitor.collector"`) when
-`collector/` changed, stop any local emulator
-(`adb -s emulator-5554 emu kill`), then run `./scripts/deploy-pixel8pro.sh`
-against the owner's Pixel 8 Pro. If it fails with
-`SSLV3_ALERT_CERTIFICATE_UNKNOWN`, ask the owner for the 6-digit Wireless
-Debugging pairing code; never substitute the emulator for the real device.
+change and deploys in the same turn:
+
+- `collector/` changed: `./scripts/restart-collector.sh`. It fast-forwards the
+  LaunchAgent's own checkout (its plist `WorkingDirectory`, not your worktree)
+  to `origin/main`, restarts the agent and waits for `/v1/health`. Never use a
+  bare `launchctl kickstart`: it restarts whatever that checkout last had.
+- `app/` changed: stop any local emulator (`adb -s emulator-5554 emu kill`), then
+  run `./scripts/deploy-pixel8pro.sh` from a checkout at the merged `HEAD`. It
+  rebuilds `assembleDebug`, and fails unless the installed `versionName` is
+  `1.1.0-<HEAD short SHA>` and the app has a pid after launch.
+- If it fails with `SSLV3_ALERT_CERTIFICATE_UNKNOWN`, ask the owner for the
+  6-digit Wireless Debugging pairing code. If the phone does not answer at all
+  (`arp -n` shows `(incomplete)`), ask the owner to wake it. Never substitute
+  the emulator for the real device.
 
 ## Local traps
 
@@ -79,11 +84,17 @@ Debugging pairing code; never substitute the emulator for the real device.
   `GRADLE_USER_HOME`. The Gradle gate has a 300s wall clock
   (`AQM_GRADLE_TIMEOUT_SECONDS`) and dumps `jstack` before killing a stuck
   worker; the per-task JUnit timeout lives in `app/build.gradle.kts`.
+- In a fresh worktree there is no `local.properties`, so a raw `./gradlew` fails
+  with "SDK location not found". Export
+  `ANDROID_HOME="$HOME/Library/Android/sdk"` first; the repo scripts already
+  default it.
 - Emulator evidence uses the headless local ARM64 AVD `Pixel_8_Pro_Virtual`
   (`emulator-5554`, created with `avdmanager create avd -n Pixel_8_Pro_Virtual
   -d pixel_8_pro`): `orca emulator attach Pixel_8_Pro_Virtual`,
   `orca emulator ax --device emulator-5554`, and
-  `adb -s emulator-5554 exec-out screencap -p`. Save captures outside the repo
+  `adb -s emulator-5554 exec-out screencap -p`. Install and launch with
+  `./scripts/deploy-pixel8pro.sh --emulator` (it starts `MainActivity`
+  explicitly; `adb shell monkey` may leave the launcher in front). Save captures outside the repo
   and stop the emulator before a deploy.
 - `git config core.hooksPath .githooks` must be set in every worktree. The
   pre-commit hook reads `.agent-workflow.conf` and runs every executable in
@@ -100,5 +111,7 @@ Debugging pairing code; never substitute the emulator for the real device.
 
 `scripts/gh-triage.py` (stage 0, global `issue-triage` skill) may plan or ask for
 info but never edits code. Ready issues post `## [PLAN]`, which the coordinator
-reviews at the plan gate. Split collector-only work (`collector/`) from UI work
+reviews at the plan gate. When `gh-issue-workflow.sh overlaps` lists a design
+issue (for example #26 for Claude), read its owner decisions and open questions
+into the plan before posting it, and ask the owner about any that are still open. Split collector-only work (`collector/`) from UI work
 (`app/`), and call out shared files that another open issue may be touching.
