@@ -28,12 +28,16 @@ GIT_ENV = {
 }
 
 ADB_STUB = """#!/usr/bin/env bash
-# Stub adb: one emulator, a configurable installed version and app pid.
+# Stub adb: configurable attached devices (STUB_DEVICES, space-separated), installed
+# version and app pid.
 echo "$*" >> "$STUB_LOG"
 if [[ "$1" == "-s" ]]; then shift 2; fi
 case "$1" in
-  devices) printf 'List of devices attached\\nemulator-5554\\tdevice\\n' ;;
+  devices)
+    echo "List of devices attached"
+    for dev in ${STUB_DEVICES-emulator-5554}; do printf '%s\\tdevice\\n' "$dev"; done ;;
   install) echo Success ;;
+  exec-out) printf 'PNGDATA' ;;
   shell)
     case "$2" in
       dumpsys) printf '    versionCode=1 minSdk=34\\r\\n    versionName=%s\\r\\n' "$STUB_VERSION" ;;
@@ -60,13 +64,16 @@ def _git(cwd: str, *args: str) -> str:
     ).stdout.strip()
 
 
-class DeployScriptTest(unittest.TestCase):
+class _DeployFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = self.tmp.name
         tools = os.path.join(root, "sdk", "platform-tools")
         os.makedirs(tools)
         _write_exec(os.path.join(tools, "adb"), ADB_STUB)
+        # Keep wireless discovery hermetic on macOS: the script puts platform-tools first
+        # on PATH, so this stub shadows /usr/bin/dns-sd and finds no phone.
+        _write_exec(os.path.join(tools, "dns-sd"), "#!/usr/bin/env bash\nexit 1\n")
         self.gradle_log = os.path.join(root, "gradle.log")
         self.gradlew = os.path.join(root, "gradlew")
         _write_exec(self.gradlew, f'#!/usr/bin/env bash\necho "$*" >> "{self.gradle_log}"\n')
@@ -86,12 +93,24 @@ class DeployScriptTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _deploy(self, **overrides):
+    def _deploy(self, *args, **overrides):
         env = {**self.env, **overrides}
         return subprocess.run(
-            ["bash", DEPLOY, "--device", "emulator-5554"],
+            ["bash", DEPLOY, *(args or ("--device", "emulator-5554"))],
             env=env, capture_output=True, text=True, timeout=60,
         )
+
+    def _adb_calls(self) -> str:
+        if not os.path.exists(self.adb_log):
+            return ""
+        with open(self.adb_log, encoding="utf-8") as fh:
+            return fh.read()
+
+    def _gradle_ran(self) -> bool:
+        return os.path.exists(self.gradle_log)
+
+
+class DeployScriptTest(_DeployFixture):
 
     def test_matching_version_and_running_app_passes(self):
         result = self._deploy()
@@ -116,6 +135,102 @@ class DeployScriptTest(unittest.TestCase):
         result = self._deploy(STUB_PID="")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("is not running", result.stderr)
+
+
+class DeployTargetingTest(_DeployFixture):
+    """Issue #38: the script is the only device entry point and never guesses a target.
+
+    The incident: the headless emulator exited, the owner's phone (wireless adb) became
+    the only attached device, and an untargeted install landed on it.
+    """
+
+    PHONE = "phone-fixture-serial"
+
+    def _installed_on(self) -> list:
+        return [line.split()[1] for line in self._adb_calls().splitlines()
+                if line.startswith("-s ") and " install " in f" {line} "]
+
+    def test_no_target_flag_is_refused_even_with_one_device(self):
+        result = self._deploy("--debug", STUB_DEVICES=self.PHONE)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("No target given", result.stderr)
+        self.assertEqual(self._installed_on(), [])
+        self.assertFalse(self._gradle_ran(), "must fail before building")
+
+    def test_emulator_flag_never_falls_back_to_the_phone(self):
+        result = self._deploy("--emulator", STUB_DEVICES=self.PHONE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no matching device", result.stderr)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_emulator_flag_picks_the_emulator_when_both_attached(self):
+        result = self._deploy("--emulator", STUB_DEVICES=f"{self.PHONE} emulator-5554")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._installed_on(), ["emulator-5554"])
+
+    def test_phone_flag_never_picks_an_emulator(self):
+        result = self._deploy("--phone", STUB_DEVICES="emulator-5554")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_phone_flag_picks_the_phone_when_both_attached(self):
+        result = self._deploy("--phone", STUB_DEVICES=f"emulator-5554 {self.PHONE}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._installed_on(), [self.PHONE])
+
+    def test_two_target_flags_are_refused(self):
+        result = self._deploy("--emulator", "--phone", STUB_DEVICES="emulator-5554")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("exactly one target", result.stderr)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_wireless_without_target_fails_before_prompting(self):
+        result = subprocess.run(
+            ["bash", DEPLOY, "--wireless"], env={**self.env, "STUB_DEVICES": ""},
+            input="", capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Wireless ADB Setup", result.stdout)
+
+    def test_phone_discovery_is_not_satisfied_by_an_attached_emulator(self):
+        # A running emulator must not count as "the phone connected": the expired-pairing
+        # diagnostic still has to fire when only the emulator answers.
+        tmpdir = os.path.join(self.tmp.name, "t")
+        os.makedirs(tmpdir)
+        with open(os.path.join(tmpdir, f"adb.{os.getuid()}.log"), "w", encoding="utf-8") as fh:
+            fh.write("SSLV3_ALERT_CERTIFICATE_UNKNOWN\n")
+        result = self._deploy("--phone", STUB_DEVICES="emulator-5554", TMPDIR=tmpdir + "/")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pairing expired", result.stdout)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_two_emulators_are_ambiguous(self):
+        result = self._deploy("--emulator", STUB_DEVICES="emulator-5554 emulator-5556")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("several devices", result.stderr)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_explicit_device_must_be_attached(self):
+        result = self._deploy("--device", "emulator-5554", STUB_DEVICES=self.PHONE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not attached", result.stderr)
+        self.assertEqual(self._installed_on(), [])
+
+    def test_screenshot_targets_the_emulator_without_building(self):
+        out = os.path.join(self.tmp.name, "shot.png")
+        result = self._deploy("--emulator", "--screenshot", out, STUB_DEVICES=f"{self.PHONE} emulator-5554")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(out, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "PNGDATA")
+        self.assertIn("-s emulator-5554 exec-out screencap -p", self._adb_calls())
+        self.assertEqual(self._installed_on(), [])
+        self.assertFalse(self._gradle_ran(), "a screenshot must not rebuild")
+
+    def test_screenshot_with_only_the_phone_is_refused(self):
+        out = os.path.join(self.tmp.name, "shot.png")
+        result = self._deploy("--emulator", "--screenshot", out, STUB_DEVICES=self.PHONE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("screencap", self._adb_calls())
 
 
 class _HealthHandler(http.server.BaseHTTPRequestHandler):

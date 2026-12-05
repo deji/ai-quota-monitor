@@ -705,13 +705,8 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
         self.assertIn('id="IconLocation" severity="error"', lint_xml, "AQM-LINT-009: Missing IconLocation error in app/lint.xml")
         self.assertIn('id="MipmapIcons" severity="error"', lint_xml, "AQM-LINT-009: Missing MipmapIcons error in app/lint.xml")
 
-        # AQM-LINT-010: scripts/deploy-pixel8pro.sh must support --device and --emulator with multi-device ambiguity protection
-        deploy_sh_path = os.path.join(self.repo_root, "scripts", "deploy-pixel8pro.sh")
-        with open(deploy_sh_path, "r", encoding="utf-8") as fh:
-            deploy_sh = fh.read()
-        self.assertIn("--device", deploy_sh, "AQM-LINT-010: scripts/deploy-pixel8pro.sh must support --device")
-        self.assertIn("--emulator", deploy_sh, "AQM-LINT-010: scripts/deploy-pixel8pro.sh must support --emulator")
-        self.assertIn("Multiple devices connected", deploy_sh, "AQM-LINT-010: deploy script must guard against ambiguous multi-device targets")
+        # AQM-LINT-010: deploy targeting is checked by behaviour, not by grepping the script:
+        # collector/tests/test_deploy_scripts.py::DeployTargetingTest (issue #38).
 
         # AQM-LINT-011: every ModalBottomSheet with a scrollable body must pin its chrome and
         # route the bounded scroller through SheetScrollGuard (never verticalScroll on the
