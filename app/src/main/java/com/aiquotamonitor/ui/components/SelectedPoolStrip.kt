@@ -223,7 +223,7 @@ fun SelectedPoolStrip(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${bucket.displayPercent(polarity).roundToInt()}% ${polarityLabel(polarity)} · resets in ${bucket.formatResetCountdown(nowEpochMs)}",
+                                text = "${bucket.displayPercent(polarity).roundToInt()}% ${polarityLabel(polarity)} · resets in ${bucket.formatResetCountdown(nowEpochMs).ifBlank { "—" }}",
                                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 10.sp,

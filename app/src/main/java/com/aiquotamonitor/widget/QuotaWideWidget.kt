@@ -46,7 +46,7 @@ import kotlinx.serialization.json.Json
 private val widgetJson = Json { ignoreUnknownKeys = true }
 
 /**
- * 4x3 three-column Provider Bento Deck: every visible bucket of every provider
+ * 4x3 multi-column Provider Bento Deck (one column per provider): every visible bucket of every provider
  * grouped into its own column, each row carrying a percent, a reset countdown,
  * and a health micro-bar. Grok exposes its OAuth lease at the column bottom.
  */

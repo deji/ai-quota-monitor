@@ -271,26 +271,8 @@ class TestClaudeProvider(unittest.TestCase):
             cache_path = os.path.join(tmpdir, "claudeAgent.json")
             storage = QuotaStorage(db_path=":memory:")
 
-            # First reading at t0: 10% used (fresh)
+            # Seed a fresh t0 reading (10% used) directly in storage
             t0 = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)
-            with open(cache_path, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {
-                        "auth": {"accessToken": "tok-SYNTHETIC"},
-                        "usageLimits": {
-                            "checkedAt": t0.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "windows": [
-                                {
-                                    "id": "five_hour",
-                                    "usedPercent": 10,
-                                    "resetsAt": (t0 + datetime.timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                }
-                            ],
-                        },
-                    },
-                    fh,
-                )
-
             storage.record_readings(
                 [{"id": "claude-5h", "remainingPercent": 90.0, "usedPercent": 10.0, "windowDurationHours": 5.0}],
                 captured_at=t0.strftime("%Y-%m-%dT%H:%M:%SZ"),
