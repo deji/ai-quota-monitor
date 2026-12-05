@@ -47,6 +47,11 @@ Running `quota.py` and `python3 -m collector collect --json` on the live host co
   | `Claude and GPT models` | `3p-5h` | `5h` (rolling) | Standby / 3P |
   | `Claude and GPT models` | `3p-weekly` | `168h` (7 days) | Standby / 3P |
 
+> **AGY 3P naming (Issue #26)**: the wire group stays `Claude and GPT models`, but the collector
+> normalizes `3p-5h` / `3p-weekly` to group `AGY 3P` with labels `AGY 3P 5-Hour` / `AGY 3P Weekly`,
+> and the app shows `AGY 3P 5h` / `AGY 3P 7d`. No UI string may call these pools "Claude": that name
+> belongs to the first-class `claude` provider (§2.4 / Issue #31).
+
 > **Gemini Pool naming (`APP-UX8`)**: `gemini-5h` and `gemini-weekly` are the single unified
 > **Gemini Pool** covering Neon, Hydrogen, and 3.8. UI copy must say `Gemini Pool 5h`,
 > `Gemini Pool 7d`, and `AGY GEMINI` (never `Flash 3.8` / `AGY FLASH`); CLI model IDs such as

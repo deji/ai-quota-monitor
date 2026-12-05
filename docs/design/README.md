@@ -35,3 +35,12 @@ Following owner review of the three Stitch prototype sets (`projects/81570706549
   - [`01-dashboard.png`](../../.stitch/designs/modern/01-dashboard.png) · [`02-detail-history.png`](../../.stitch/designs/modern/02-detail-history.png) · [`03-widgets-settings.png`](../../.stitch/designs/modern/03-widgets-settings.png)
 - **Set 3 — Avant-Garde (`assets/5766478320191827137`)**:
   - [`01-dashboard.png`](../../.stitch/designs/avant_garde/01-dashboard.png) · [`02-detail-history.png`](../../.stitch/designs/avant_garde/02-detail-history.png) · [`03-widgets-settings.png`](../../.stitch/designs/avant_garde/03-widgets-settings.png)
+
+---
+
+## Claude Provider, AGY 3P Naming & Chronograph Tap Model (Issues #26 / #31)
+
+- **Claude provider**: a fourth provider hue (`#F08A5D`) on the Chronograph halo, a `Claude` chip between `Grok` and `All`, a Claude lane in the Activity Board, one 2×2 Critical Pools cell (the existing one-pool-per-provider rule), and a fourth column in the 4×3 wide deck. Whether coral should stay (it sits close to amber warning and coral wall-hit) is open in Issue #35.
+- **AGY 3P**: Antigravity's Claude & GPT pools are always labelled `AGY 3P …` so they can't be confused with the Claude provider; still hidden by default (`Hide AGY 3P` preset).
+- **Chronograph taps** (`resolveChronographTap`): centre → All; ring (pool wedge or the provider halo at the edge) → that provider, same as its chip; ring again inside the focused provider → that pool; the selected pool again → All. Each tap fires exactly one selection callback (`ChronoSelection.dispatch`), because the dashboard's callbacks clear each other.
+- **Open design work**: Activity Quilt semantics and the prototype reference branch `proto/claude-design-reference` live in Issue #35; a more useful centre caption than `Next reset` is Issue #36.

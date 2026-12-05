@@ -19,6 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -127,7 +129,9 @@ private data class ChronoWedge(
  *
  * Wedge order comes straight from [QuotaSnapshot.resolveWideProviderGroups], so
  * every pool keeps the same permanent address as the 4x3 Glance widget. Tapping
- * a wedge isolates it; tapping the centre returns to All Providers.
+ * the ring selects that provider (as its chip does), tapping a pool of the
+ * already-selected provider drills into that pool, tapping the selected pool
+ * again or the centre returns to All Providers. See [resolveChronographTap].
  */
 @Composable
 fun QuotaChronographCard(
@@ -169,6 +173,13 @@ fun QuotaChronographCard(
     val selectedProvider = selectedBucket?.let { providerForBucket(snapshot, it.id) }
         ?: normalizeProviderId(selectedProviderId)
 
+    // The tap detector lives for the whole composition; read the latest state through these.
+    val currentWedges by rememberUpdatedState(wedges)
+    val currentProvider by rememberUpdatedState(selectedProvider)
+    val currentBucketId by rememberUpdatedState(selectedBucket?.id)
+    val currentOnSelectBucket by rememberUpdatedState(onSelectBucket)
+    val currentOnSelectProvider by rememberUpdatedState(onSelectProvider)
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -186,7 +197,7 @@ fun QuotaChronographCard(
         Box(
             modifier = Modifier
                 .size(CHRONO_SIZE)
-                .pointerInput(wedges, selectedBucket?.id) {
+                .pointerInput(Unit) {
                     detectTapGestures { tap ->
                         val center = Offset(size.width / 2f, size.height / 2f)
                         val dx = tap.x - center.x
@@ -195,32 +206,26 @@ fun QuotaChronographCard(
                         val outer = minOf(size.width, size.height) / 2f - 6.dp.toPx()
                         val inner = outer - CHRONO_BAND.toPx()
 
-                        if (radius < inner * 0.72f) {
-                            onSelectBucket(null)
-                            onSelectProvider(null)
-                            return@detectTapGestures
-                        }
-                        if (radius > outer + 16.dp.toPx() || radius < inner - 12.dp.toPx()) {
-                            return@detectTapGestures
-                        }
-
-                        var degrees = Math.toDegrees(atan2(dy, dx).toDouble()).toFloat() + 90f
-                        if (degrees < 0f) degrees += 360f
-                        if (degrees >= 360f) degrees -= 360f
-
-                        val hit = wedges.firstOrNull { wedge ->
-                            degrees >= (wedge.slotStart + 90f) &&
-                                degrees < (wedge.slotStart + 90f + wedge.slotSweep)
-                        }
-                        if (hit != null) {
-                            if (hit.item.id == selectedBucket?.id) {
-                                onSelectBucket(null)
-                                onSelectProvider(null)
-                            } else {
-                                onSelectBucket(hit.item.id)
-                                onSelectProvider(null)
+                        val target = when {
+                            radius < inner * 0.72f -> ChronoTapTarget.Centre
+                            radius > outer + 16.dp.toPx() || radius < inner - 12.dp.toPx() -> null
+                            else -> {
+                                var degrees = Math.toDegrees(atan2(dy, dx).toDouble()).toFloat() + 90f
+                                if (degrees < 0f) degrees += 360f
+                                if (degrees >= 360f) degrees -= 360f
+                                currentWedges.firstOrNull { wedge ->
+                                    degrees >= (wedge.slotStart + 90f) &&
+                                        degrees < (wedge.slotStart + 90f + wedge.slotSweep)
+                                }?.let { ChronoTapTarget.Ring(providerId = it.groupId, bucketId = it.item.id) }
                             }
-                        }
+                        } ?: return@detectTapGestures
+
+                        val next = resolveChronographTap(
+                            target = target,
+                            selectedProviderId = currentProvider,
+                            selectedBucketId = currentBucketId
+                        )
+                        next.dispatch(currentOnSelectBucket, currentOnSelectProvider)
                     }
                 },
             contentAlignment = Alignment.Center
@@ -569,3 +574,47 @@ private fun LegendPill(
 private val CHRONO_SIZE = 244.dp
 private val CHRONO_BAND = 14.dp
 private const val WEDGE_GAP = 11f
+
+/** Where a tap on the Chronograph landed. */
+internal sealed interface ChronoTapTarget {
+    data object Centre : ChronoTapTarget
+    data class Ring(val providerId: String, val bucketId: String) : ChronoTapTarget
+}
+
+/** Selection after a Chronograph tap; both null means All Providers. */
+internal data class ChronoSelection(val bucketId: String?, val providerId: String?)
+
+/**
+ * Chronograph tap model (issue #26):
+ * - centre → All;
+ * - ring, provider not yet in focus → select that provider (same as its chip);
+ * - ring, provider already in focus (provider or one of its pools) → select that pool;
+ * - the currently selected pool again → All.
+ */
+internal fun resolveChronographTap(
+    target: ChronoTapTarget,
+    selectedProviderId: String?,
+    selectedBucketId: String?
+): ChronoSelection = when (target) {
+    ChronoTapTarget.Centre -> ChronoSelection(bucketId = null, providerId = null)
+    is ChronoTapTarget.Ring -> {
+        val tappedProvider = normalizeProviderId(target.providerId)
+        when {
+            target.bucketId == selectedBucketId -> ChronoSelection(bucketId = null, providerId = null)
+            tappedProvider == normalizeProviderId(selectedProviderId) ->
+                ChronoSelection(bucketId = target.bucketId, providerId = null)
+            else -> ChronoSelection(bucketId = null, providerId = tappedProvider)
+        }
+    }
+}
+
+/**
+ * Apply a selection with exactly one callback. The dashboard's callbacks each
+ * clear the other selection, so calling both wiped every pool tap (issue #26).
+ */
+internal fun ChronoSelection.dispatch(
+    onSelectBucket: (String?) -> Unit,
+    onSelectProvider: (String?) -> Unit
+) {
+    if (bucketId != null) onSelectBucket(bucketId) else onSelectProvider(providerId)
+}

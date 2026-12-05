@@ -98,6 +98,35 @@ class TestCollectorProviderParsers(unittest.TestCase):
         self.assertEqual(gemini_5h["remainingPercent"], 97.9)
         self.assertEqual(gemini_5h["usedPercent"], 2.1)
 
+    def test_agy_3p_pools_are_labelled_agy_3p_not_claude(self):
+        """Issue #26: AGY's third-party pools must never read as the Claude provider."""
+        fixture = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-5h", "name": "Five Hour", "window": "5h",
+                                 "remaining_fraction": 1.0, "reset_time": "2026-11-01T20:18:55Z"},
+                                {"id": "3p-weekly", "name": "Weekly", "window": "weekly",
+                                 "remaining_fraction": 0.4, "reset_time": "2026-11-08T06:29:51Z"},
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        buckets = {b["id"]: b for b in AgyProvider.parse(fixture)}
+        self.assertEqual(buckets["3p-5h"]["label"], "AGY 3P 5-Hour")
+        self.assertEqual(buckets["3p-weekly"]["label"], "AGY 3P Weekly")
+        for bucket in buckets.values():
+            self.assertEqual(bucket["group"], "AGY 3P")
+            self.assertNotIn("Claude", bucket["label"])
+            self.assertNotIn("Claude", bucket["group"])
+
     def test_agy_parser_skips_missing_remaining_fraction(self):
         """Low 10: verify buckets with missing or None remaining_fraction are skipped."""
         fixture = {

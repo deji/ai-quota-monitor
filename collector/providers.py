@@ -114,11 +114,11 @@ class AgyProvider:
                     label = "Gemini Weekly"
                     group_name = "Gemini Models"
                 elif bid == "3p-5h":
-                    label = "Claude & GPT 5-Hour"
-                    group_name = "Claude and GPT models"
+                    label = "AGY 3P 5-Hour"
+                    group_name = "AGY 3P"
                 elif bid == "3p-weekly":
-                    label = "Claude & GPT Weekly"
-                    group_name = "Claude and GPT models"
+                    label = "AGY 3P Weekly"
+                    group_name = "AGY 3P"
 
                 # Low 10: Do not default missing agy remaining_fraction to 1.0 (skip bucket if None or invalid)
                 raw_frac = b.get("remaining_fraction")

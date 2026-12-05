@@ -177,14 +177,14 @@ fun ModelFilterSheet(
                 val allBucketIds = snapshot.providers.flatMap { it.buckets }.map { it.id }.toSet() + KNOWN_ALL_BUCKET_IDS
                 val orcaCoreHidden = allBucketIds.filterNot { it in ORCA_CORE_VISIBLE_IDS }.toSet()
 
-                val isHideClaudeActive = hiddenBucketIds == PreferencesStore.DEFAULT_HIDDEN_BUCKET_IDS
+                val isHideAgy3pActive = hiddenBucketIds == PreferencesStore.DEFAULT_HIDDEN_BUCKET_IDS
                 val isOrcaCoreActive = hiddenBucketIds.isNotEmpty() && hiddenBucketIds == orcaCoreHidden
                 val isShowAllActive = hiddenBucketIds.isEmpty()
 
                 FilterChip(
-                    selected = isHideClaudeActive,
+                    selected = isHideAgy3pActive,
                     onClick = { onSetHiddenBuckets(PreferencesStore.DEFAULT_HIDDEN_BUCKET_IDS) },
-                    label = { Text("Hide Claude / 3P") },
+                    label = { Text("Hide AGY 3P") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer

@@ -87,8 +87,8 @@ object SeedData {
                 ),
                 QuotaBucket(
                     id = "3p-5h",
-                    group = "Claude and GPT models",
-                    label = "Claude & GPT 5h Rolling",
+                    group = "AGY 3P",
+                    label = "AGY 3P 5h Rolling",
                     windowType = "rolling",
                     windowDurationHours = 5,
                     remainingPercent = 100.0,
@@ -102,8 +102,8 @@ object SeedData {
                 ),
                 QuotaBucket(
                     id = "3p-weekly",
-                    group = "Claude and GPT models",
-                    label = "Claude & GPT Weekly",
+                    group = "AGY 3P",
+                    label = "AGY 3P Weekly",
                     windowType = "weekly",
                     windowDurationHours = 168,
                     remainingPercent = 41.7,

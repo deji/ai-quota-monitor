@@ -468,7 +468,7 @@ private fun grokLeaseLabel(snapshot: QuotaSnapshot): String {
 private fun siblingContext(bucket: QuotaBucket): String = when (bucket.id) {
     "gemini-argon-wtu-weekly" -> "Planner · Gemini 4 Argon"
     "gemini-5h", "gemini-weekly" -> "Gemini Pool (Neon·Hyd·3.8)"
-    "3p-5h", "3p-weekly" -> "Standby · Claude & GPT 3P"
+    "3p-5h", "3p-weekly" -> "Standby · AGY 3P"
     "opencode-rolling", "opencode-weekly", "opencode-monthly" -> "Builder · OpenCode Go"
     "grok-weekly-credits" -> "Reviewer · Unified credits"
     "claude-5h", "claude-weekly" -> "Claude · via T3 Code"

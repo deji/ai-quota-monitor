@@ -95,7 +95,9 @@ change and deploys in the same turn:
   `adb -s emulator-5554 exec-out screencap -p`. Install and launch with
   `./scripts/deploy-pixel8pro.sh --emulator` (it starts `MainActivity`
   explicitly; `adb shell monkey` may leave the launcher in front). Save captures outside the repo
-  and stop the emulator before a deploy.
+  and stop the emulator before a deploy. Always pass `-s emulator-5554`: the
+  owner's Pixel is often attached over wireless debugging, and a bare
+  `adb install` after the emulator exits lands on the phone.
 - `git config core.hooksPath .githooks` must be set in every worktree. The
   pre-commit hook reads `.agent-workflow.conf` and runs every executable in
   `.githooks/pre-commit.d/`; the pre-push hook additionally runs every
