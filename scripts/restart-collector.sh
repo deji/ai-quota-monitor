@@ -19,7 +19,8 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 [[ -f "$PLIST" ]] || die "LaunchAgent plist not found ($PLIST). Install it with: python3 -m collector install-launchd"
 
-CHECKOUT="$(plutil -extract WorkingDirectory raw -o - "$PLIST" 2>/dev/null || true)"
+# plistlib, not plutil: plutil exists only on macOS, and the tests run on Linux CI too.
+CHECKOUT="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb")).get("WorkingDirectory", ""))' "$PLIST" 2>/dev/null || true)"
 if [[ -z "$CHECKOUT" ]] || ! git -C "$CHECKOUT" rev-parse --git-dir >/dev/null 2>&1; then
   die "LaunchAgent WorkingDirectory is not a git checkout."
 fi
