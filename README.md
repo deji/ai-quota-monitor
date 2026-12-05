@@ -195,7 +195,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
 Once your Pixel 8 Pro has Wireless Debugging enabled (and is paired with this Mac) or is connected via USB-C, run:
 
 ```bash
-# Auto-discovers paired Wireless ADB over Bonjour (_adb-tls-connect._tcp) if not yet connected, installs, and launches:
+# Rebuilds the debug APK at HEAD, auto-discovers paired Wireless ADB over Bonjour (_adb-tls-connect._tcp)
+# if not yet connected, installs, launches, and fails unless the installed versionName matches HEAD
+# and the app is running:
 ./scripts/deploy-pixel8pro.sh
 
 # Or deploy specifically to a local virtual emulator (e.g. Pixel_8_Pro_Virtual / emulator-5554):
@@ -228,6 +230,14 @@ To verify the adaptive launcher icon in both modes on a local emulator, swipe up
      - Tap **Save & Test Sync**.
 
 ---
+
+
+#### Restart the Mac collector after a collector change
+
+```bash
+# Fast-forwards the LaunchAgent's own checkout to origin/main, restarts it, and waits for /v1/health:
+./scripts/restart-collector.sh
+```
 
 ### 5. GitHub Issue-First Workflow, Agent Attribution & 3-Gate `grok-4.7` Reviews (`scripts/gh-issue-workflow.sh` & `scripts/review-plan-and-code.sh`)
 
