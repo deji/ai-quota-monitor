@@ -175,11 +175,13 @@ if [[ "$BUILD_VARIANT" == "release" ]]; then
   ./gradlew assembleRelease
 else
   APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-  if [[ ! -f "$APK_PATH" ]]; then
-    echo "APK not found at $APK_PATH; running verify-all.sh first..."
-    ./scripts/verify-all.sh
-  fi
+  # Always rebuild at HEAD: reusing an existing APK can silently ship an old build.
+  echo "==> Building Debug APK at HEAD ($APK_PATH)..."
+  "${AQM_GRADLEW:-./gradlew}" --no-daemon assembleDebug
 fi
+
+APP_ID="com.aiquotamonitor"
+EXPECTED_VERSION_NAME="1.1.0-$(git rev-parse --short=4 HEAD)"
 
 if [[ "$EMULATOR_ONLY" -eq 1 ]]; then
   TARGET_DEVICE="$(adb devices | grep -E '^emulator-[0-9]+[[:space:]]+device' | awk '{print $1}' | head -n 1 || true)"
@@ -233,6 +235,26 @@ echo "==> Deploying to target device: $TARGET_DEVICE"
 echo "==> Installing $APK_PATH onto $TARGET_DEVICE..."
 adb "${ADB_TARGET[@]}" install -r "$APK_PATH"
 
+# Prove the install took: the installed versionName must embed HEAD's short SHA.
+INSTALLED_VERSION_NAME="$(adb "${ADB_TARGET[@]}" shell dumpsys package "$APP_ID" \
+  | tr -d '\r' | sed -n 's/^[[:space:]]*versionName=//p' | head -n 1)"
+if [[ "$INSTALLED_VERSION_NAME" != "$EXPECTED_VERSION_NAME" ]]; then
+  echo "ERROR: $TARGET_DEVICE has versionName '${INSTALLED_VERSION_NAME:-<none>}', expected '$EXPECTED_VERSION_NAME' (HEAD). The new build is NOT installed." >&2
+  exit 1
+fi
+echo "==> Verified installed version: $INSTALLED_VERSION_NAME"
+
 echo "==> Launching AI Quota Monitor (MainActivity)..."
-adb "${ADB_TARGET[@]}" shell am start -n com.aiquotamonitor/.ui.MainActivity
-echo "Done."
+adb "${ADB_TARGET[@]}" shell am start -n "$APP_ID/.ui.MainActivity"
+
+APP_PID=""
+for _ in $(seq 1 "${AQM_LAUNCH_WAIT_SECONDS:-10}"); do
+  APP_PID="$(adb "${ADB_TARGET[@]}" shell pidof "$APP_ID" 2>/dev/null | tr -d '\r' || true)"
+  [[ -n "$APP_PID" ]] && break
+  sleep 1
+done
+if [[ -z "$APP_PID" ]]; then
+  echo "ERROR: $APP_ID is not running on $TARGET_DEVICE after launch (crashed on start?). Check: adb -s $TARGET_DEVICE logcat -b crash -d" >&2
+  exit 1
+fi
+echo "Done: $INSTALLED_VERSION_NAME running on $TARGET_DEVICE (pid $APP_PID)."
