@@ -38,7 +38,8 @@ case "$1" in
     case "$2" in
       dumpsys) printf '    versionCode=1 minSdk=34\\r\\n    versionName=%s\\r\\n' "$STUB_VERSION" ;;
       am) echo "Starting: Intent" ;;
-      pidof) [[ -n "${STUB_PID:-}" ]] && printf '%s\\r\\n' "$STUB_PID" ;;
+      # Like Android, pidof exits 1 when the process is not running.
+      pidof) if [[ -n "${STUB_PID:-}" ]]; then printf '%s\\r\\n' "$STUB_PID"; else exit 1; fi ;;
     esac ;;
 esac
 exit 0
@@ -70,7 +71,7 @@ class DeployScriptTest(unittest.TestCase):
         self.gradlew = os.path.join(root, "gradlew")
         _write_exec(self.gradlew, f'#!/usr/bin/env bash\necho "$*" >> "{self.gradle_log}"\n')
         self.adb_log = os.path.join(root, "adb.log")
-        head = _git(REPO_ROOT, "rev-parse", "--short=4", "HEAD")
+        head = _git(REPO_ROOT, "rev-parse", "HEAD")[:4]  # same rule as app/build.gradle.kts
         self.expected_version = f"1.1.0-{head}"
         self.env = {
             **os.environ,

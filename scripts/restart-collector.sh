@@ -47,16 +47,17 @@ health_urls() {
   pid="$("$LAUNCHCTL" print "gui/$(id -u)/$LABEL" 2>/dev/null | awk '/^[[:space:]]*pid = /{print $3; exit}')"
   [[ -n "$pid" ]] || return 0
   lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null \
-    | awk 'NR>1{print "http://" $9 "/v1/health"}'
+    | awk 'NR>1{addr=$9; sub(/^\*:/, "127.0.0.1:", addr); sub(/^\[::\]:/, "[::1]:", addr); print "http://" addr "/v1/health"}'
 }
 
 for _ in $(seq 1 "$WAIT_SECONDS"); do
-  for url in $(health_urls); do
+  while IFS= read -r url; do
+    [[ -n "$url" ]] || continue
     if [[ "$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$url" || true)" == "200" ]]; then
       echo "Done: collector healthy at $SHA ($url)."
       exit 0
     fi
-  done
+  done < <(health_urls)
   sleep 1
 done
 die "collector did not report healthy on /v1/health within ${WAIT_SECONDS}s after restart (check ~/Library/Logs/ai-quota-monitor/)."

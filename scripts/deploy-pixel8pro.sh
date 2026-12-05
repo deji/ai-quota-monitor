@@ -181,7 +181,9 @@ else
 fi
 
 APP_ID="com.aiquotamonitor"
-EXPECTED_VERSION_NAME="1.1.0-$(git rev-parse --short=4 HEAD)"
+# Match app/build.gradle.kts exactly: it takes the first 4 hex chars. `--short=4` is only a
+# minimum and grows on a prefix collision, so it must not be used here.
+EXPECTED_VERSION_NAME="1.1.0-$(git rev-parse HEAD | cut -c1-4)"
 
 if [[ "$EMULATOR_ONLY" -eq 1 ]]; then
   TARGET_DEVICE="$(adb devices | grep -E '^emulator-[0-9]+[[:space:]]+device' | awk '{print $1}' | head -n 1 || true)"
