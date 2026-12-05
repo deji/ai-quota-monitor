@@ -93,13 +93,66 @@ class ActivityAggregatorTest {
         ActivityRange.values().forEach { range ->
             ActivityAggregator.aggregate(snapshot, range).cells.forEach { cell ->
                 assertTrue("intensity 0..4 for $range", cell.intensityLevel in 0..4)
-                val dots = cell.agyDots + cell.openCodeDots + cell.grokDots
+                val dots = cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
                 assertTrue("dots <= 10 for $range", dots <= 10)
                 if (cell.totalDelta > 0.0) {
                     assertTrue("active cells light a dot for $range", dots > 0)
                 }
             }
         }
+    }
+
+    @Test
+    fun testClaudeLaneAggregatesDeltasAndLedDots() {
+        val base = snapshotWith(
+            ActivitySummary(
+                window5h = listOf(
+                    ActivityBin(
+                        startAt = "2026-11-18T07:00:00Z",
+                        endAt = "2026-11-18T07:15:00Z",
+                        deltas = mapOf(
+                            "gemini-5h" to 2.0,
+                            "claude-5h" to 6.0,
+                            "claude-weekly" to 1.5
+                        )
+                    )
+                )
+            )
+        )
+        val withClaude = base.copy(
+            providers = base.providers + ProviderQuota(
+                id = "claude",
+                displayName = "Claude",
+                subtitle = "5h & Weekly (via T3 Code)",
+                status = "ok",
+                buckets = listOf(
+                    bucket("claude-5h", "Claude 5h"),
+                    bucket("claude-weekly", "Claude 7d")
+                )
+            )
+        )
+
+        val all = ActivityAggregator.aggregate(withClaude, ActivityRange.H5)
+        val cell = all.cells.single()
+        assertEquals(9.5, cell.totalDelta, 0.001)
+        assertEquals(7.5, cell.claudeDelta, 0.001)
+        assertTrue(cell.claudeDots > 0)
+        assertEquals("claude", cell.dominantProviderId)
+
+        val claudeOnly = ActivityAggregator.aggregate(
+            withClaude,
+            ActivityRange.H5,
+            selectedProviderId = "claude"
+        )
+        assertEquals(7.5, claudeOnly.cells.single().totalDelta, 0.001)
+        assertEquals("claude", claudeOnly.cells.single().dominantProviderId)
+
+        val fiveHourOnly = ActivityAggregator.aggregate(
+            withClaude,
+            ActivityRange.H5,
+            selectedBucketId = "claude-5h"
+        )
+        assertEquals(6.0, fiveHourOnly.cells.single().totalDelta, 0.001)
     }
 
     @Test

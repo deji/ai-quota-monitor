@@ -1,6 +1,7 @@
-"""Defensive quota collectors and parsers for agy, opencode go, and grok providers."""
+"""Defensive quota collectors and parsers for agy, opencode go, grok, and claude providers."""
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ from collector.storage import QuotaStorage
 
 DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
 DEFAULT_OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+DEFAULT_CLAUDE_T3_CACHE = os.path.expanduser("~/.t3/caches/claudeAgent.json")
+CLAUDE_CACHE_STALE_SECONDS = 30 * 60
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -456,6 +459,175 @@ class GrokProvider:
         return [bucket]
 
 
+class ClaudeProvider:
+    """Read-only provider for Claude subscription limits from T3 Code's cache."""
+
+    _WINDOW_SPECS = (
+        ("five_hour", "claude-5h", "Claude 5h", "rolling", 5.0),
+        ("seven_day", "claude-weekly", "Claude 7d", "weekly", 168.0),
+    )
+
+    _SAFE_WINDOW_KEYS = (
+        "id",
+        "kind",
+        "label",
+        "windowDurationMins",
+        "usedPercent",
+        "resetsAt",
+    )
+
+    def __init__(self, cache_path: Optional[str] = None):
+        raw_path = cache_path or os.environ.get("AQM_CLAUDE_T3_CACHE") or DEFAULT_CLAUDE_T3_CACHE
+        self.cache_path = os.path.expanduser(raw_path)
+
+    def collect(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Read only usageLimits.{checkedAt, windows} from T3 Code's claudeAgent cache.
+
+        Never copies, logs, returns, or includes in error strings any other key
+        (such as ``auth``) or raw file contents.
+        """
+        if not self.cache_path or not os.path.exists(self.cache_path):
+            return None, "cache_missing"
+
+        try:
+            with open(self.cache_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            return None, "cache_missing"
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return None, "format_changed"
+        except OSError as exc:
+            return None, f"cache_read_error: {type(exc).__name__}"
+
+        if not isinstance(raw, dict):
+            return None, "format_changed"
+
+        usage_limits = raw.get("usageLimits")
+        if usage_limits is None:
+            return None, "not_subscribed"
+        if not isinstance(usage_limits, dict):
+            return None, "format_changed"
+
+        windows = usage_limits.get("windows")
+        if not isinstance(windows, list):
+            return None, "format_changed"
+
+        raw_checked_at = usage_limits.get("checkedAt")
+        safe_checked_at = raw_checked_at if isinstance(raw_checked_at, str) else None
+        safe_windows: List[Dict[str, Any]] = []
+        for item in windows:
+            if not isinstance(item, dict):
+                continue
+            safe_windows.append({
+                key: item[key]
+                for key in self._SAFE_WINDOW_KEYS
+                if key in item
+            })
+
+        return {"checkedAt": safe_checked_at, "windows": safe_windows}, None
+
+    @staticmethod
+    def normalized_checked_at(usage_limits: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Return UTC ISO-8601 checkedAt string if valid, else None."""
+        if not isinstance(usage_limits, dict):
+            return None
+        checked_at = usage_limits.get("checkedAt")
+        if not isinstance(checked_at, str) or not checked_at.strip():
+            return None
+        parsed = parse_iso_datetime(checked_at)
+        if parsed is None:
+            return None
+        return parsed.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def is_stale(
+        usage_limits: Optional[Dict[str, Any]],
+        now: Optional[datetime.datetime] = None,
+    ) -> bool:
+        """Return True when checkedAt is missing, unparseable, or older than CLAUDE_CACHE_STALE_SECONDS."""
+        if not isinstance(usage_limits, dict):
+            return True
+        checked_at = usage_limits.get("checkedAt")
+        if not isinstance(checked_at, str) or not checked_at.strip():
+            return True
+        checked_dt = parse_iso_datetime(checked_at)
+        if checked_dt is None:
+            return True
+        now_dt = _coerce_utc(now)
+        return (now_dt - checked_dt).total_seconds() > CLAUDE_CACHE_STALE_SECONDS
+
+    @staticmethod
+    def parse(
+        usage_limits: Optional[Dict[str, Any]],
+        now: Optional[datetime.datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Defensively parse T3 Code usageLimits into normalized raw Claude buckets."""
+        if not usage_limits or not isinstance(usage_limits, dict):
+            return []
+
+        windows = usage_limits.get("windows")
+        if not isinstance(windows, list):
+            return []
+
+        now_dt = _coerce_utc(now)
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for item in windows:
+            if not isinstance(item, dict):
+                continue
+            wid = item.get("id")
+            if isinstance(wid, str) and wid not in by_id:
+                by_id[wid] = item
+
+        buckets: List[Dict[str, Any]] = []
+        for wire_id, bid, label, window_type, window_hours in ClaudeProvider._WINDOW_SPECS:
+            win = by_id.get(wire_id)
+            if win is None:
+                continue
+
+            raw_used = win.get("usedPercent")
+            if isinstance(raw_used, bool) or not isinstance(raw_used, (int, float)):
+                continue
+            used_val = float(raw_used)
+            if not math.isfinite(used_val):
+                continue
+
+            used_pct = max(0.0, min(100.0, round(used_val, 1)))
+            rem_pct = round(100.0 - used_pct, 1)
+
+            raw_resets = win.get("resetsAt")
+            resets_dt = parse_iso_datetime(raw_resets) if isinstance(raw_resets, str) else None
+            if resets_dt is not None:
+                if resets_dt <= now_dt:
+                    used_pct = 0.0
+                    rem_pct = 100.0
+                    resets_at: Optional[str] = None
+                else:
+                    resets_at = resets_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                resets_at = None
+
+            buckets.append({
+                "id": bid,
+                "group": "Claude",
+                "label": label,
+                "windowType": window_type,
+                "windowDurationHours": window_hours,
+                "remainingPercent": rem_pct,
+                "usedPercent": used_pct,
+                "resetsAt": resets_at,
+            })
+
+        return buckets
+
+
+def _coerce_utc(moment: Optional[datetime.datetime]) -> datetime.datetime:
+    if moment is None:
+        return datetime.datetime.now(datetime.timezone.utc)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.astimezone(datetime.timezone.utc)
+
+
 def normalize_bucket(
     bucket_raw: Dict[str, Any],
     captured_at: str,
@@ -533,6 +705,8 @@ def assemble_snapshot(
     host_name: Optional[str] = None,
     captured_at: Optional[str] = None,
     errors: Optional[Dict[str, str]] = None,
+    claude_buckets: Optional[List[Dict[str, Any]]] = None,
+    claude_checked_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Assemble normalized v1 Quota Snapshot from provider buckets."""
     timestamp = captured_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -543,9 +717,10 @@ def assemble_snapshot(
     norm_agy = [normalize_bucket(b, timestamp, storage) for b in agy_buckets]
     norm_oc = [normalize_bucket(b, timestamp, storage) for b in opencode_buckets]
     norm_grok = [normalize_bucket(b, timestamp, storage) for b in grok_buckets]
+    norm_claude = [normalize_bucket(b, timestamp, storage) for b in (claude_buckets or [])]
 
     # Map bucket IDs for role lookups
-    all_buckets_map = {b["id"]: b for b in (norm_agy + norm_oc + norm_grok)}
+    all_buckets_map = {b["id"]: b for b in (norm_agy + norm_oc + norm_grok + norm_claude)}
 
     # Orca Roles resolution
     # PLANNER: Gemini 4 Argon
@@ -631,6 +806,14 @@ def assemble_snapshot(
             "status": errs.get("grok", "ok"),
             "buckets": norm_grok,
         },
+        {
+            "id": "claude",
+            "displayName": "Claude",
+            "subtitle": "5h & Weekly (via T3 Code)",
+            "status": errs.get("claude", "ok"),
+            "sourceCheckedAt": claude_checked_at,
+            "buckets": norm_claude,
+        },
     ]
 
     history = storage.get_history(limit=50) if storage else []
@@ -674,6 +857,7 @@ def collect_all_quotas(
     active_hours_end: str = "22:00",
     grok_auth_path: Optional[str] = None,
     tz: Optional[datetime.tzinfo] = None,
+    claude_cache_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Orchestrate quota collection from all providers, record to SQLite, and assemble snapshot."""
     # 1. Smart prime Grok if needed
@@ -690,10 +874,15 @@ def collect_all_quotas(
     agy_prov = AgyProvider()
     oc_prov = OpencodeGoProvider()
     grok_prov = GrokProvider(auth_path=grok_auth_path)
+    claude_prov = ClaudeProvider(cache_path=claude_cache_path)
 
     agy_raw, agy_err = agy_prov.collect()
     oc_raw, oc_err = oc_prov.collect()
     grok_raw, grok_err = grok_prov.collect()
+    claude_raw, claude_err = claude_prov.collect()
+
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     errors = {}
     if agy_err:
@@ -706,16 +895,23 @@ def collect_all_quotas(
     agy_b = AgyProvider.parse(agy_raw)
     oc_b = OpencodeGoProvider.parse(oc_raw)
     grok_b = GrokProvider.parse(grok_raw)
+    claude_b = ClaudeProvider.parse(claude_raw, now=now_dt) if claude_raw is not None else []
+    claude_checked_at = ClaudeProvider.normalized_checked_at(claude_raw)
 
     if not oc_err and oc_raw is not None and len(oc_b) == 0:
         errors["opencode_go"] = "parse_error"
     if grok_err == "parse_error" or (not grok_err and grok_raw is not None and len(grok_b) == 0):
         errors["grok"] = "parse_error"
 
-    now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    claude_stale = False
+    if claude_err:
+        errors["claude"] = claude_err
+    elif claude_raw is not None and ClaudeProvider.is_stale(claude_raw, now=now_dt):
+        errors["claude"] = "stale"
+        claude_stale = True
 
-    # Record readings in storage if available
-    all_raw_buckets = agy_b + oc_b + grok_b
+    # Record readings in storage if available (never record stale Claude values)
+    all_raw_buckets = agy_b + oc_b + grok_b + ([] if claude_stale else claude_b)
     if storage and all_raw_buckets:
         storage.record_readings(all_raw_buckets, captured_at=now_str)
 
@@ -728,6 +924,8 @@ def collect_all_quotas(
         host_name="collector",
         captured_at=now_str,
         errors=errors,
+        claude_buckets=claude_b,
+        claude_checked_at=claude_checked_at,
     )
 
     return snapshot

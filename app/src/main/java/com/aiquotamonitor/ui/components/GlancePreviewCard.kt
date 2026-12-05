@@ -233,7 +233,7 @@ fun GlancePreviewCard(
 
             // 2. 4x3 Wide Provider Bento Deck In-App Preview
             Text(
-                text = "Provider Quota Deck (4x3 Three-Column Bento)",
+                text = "Provider Quota Deck (4x3 Multi-Column Bento)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 11.sp
@@ -416,6 +416,7 @@ private fun WideProviderColumnPreview(
         "agy" -> Color(0xFF38BDF8)
         "opencode", "opencode_go" -> Color(0xFFA78BFA)
         "grok" -> EMERALD
+        "claude" -> Color(0xFFF08A5D)
         else -> SLATE
     }
 

@@ -1302,7 +1302,7 @@ class QuotaRepositoryImplTest {
             null
         )
         assertNotNull(hiddenRole)
-        assertEquals("grok-weekly-credits", hiddenRole?.id)
+        assertEquals("claude-weekly", hiddenRole?.id)
         assertTrue(hiddenRole!!.isFallback)
 
         // All hidden => no cell at all.
@@ -1327,9 +1327,9 @@ class QuotaRepositoryImplTest {
         assertEquals("grok-weekly-credits", items[2].id)
         assertFalse(items[2].isFallback)
         // Slot 0 resolves from its own fallback substitute, with that substitute's identity.
-        assertEquals("opencode-weekly", items[0].id)
+        assertEquals("claude-weekly", items[0].id)
         assertTrue(items[0].isFallback)
-        assertEquals("OPENCODE", items[0].categoryLabel)
+        assertEquals("CLAUDE", items[0].categoryLabel)
         assertFalse(items.any { it.remainingPercent.isNaN() })
     }
 
@@ -1365,7 +1365,7 @@ class QuotaRepositoryImplTest {
         assertEquals(3, items.size)
         // PLANNER is unresolved, so slot 0 fills from the pool without stealing BUILDER/REVIEWER.
         assertTrue(items[0].isFallback)
-        assertEquals("opencode-weekly", items[0].id)
+        assertEquals("claude-weekly", items[0].id)
         assertEquals("role:BUILDER", items[1].id)
         assertEquals("role:REVIEWER", items[2].id)
         assertFalse(items[1].isFallback)
@@ -1445,7 +1445,7 @@ class QuotaRepositoryImplTest {
         val snapshot = SeedData.createSeedSnapshot()
 
         assertEquals(
-            listOf("gemini-argon-wtu-weekly", "opencode-rolling", "grok-weekly-credits", "gemini-5h"),
+            listOf("gemini-argon-wtu-weekly", "opencode-rolling", "grok-weekly-credits", "claude-weekly"),
             compactIds(snapshot)
         )
     }
@@ -1456,7 +1456,7 @@ class QuotaRepositoryImplTest {
 
         // With the only Grok bucket hidden, the grid fills from the remaining pool.
         assertEquals(
-            listOf("gemini-argon-wtu-weekly", "opencode-rolling", "gemini-5h", "opencode-weekly"),
+            listOf("gemini-argon-wtu-weekly", "opencode-rolling", "claude-weekly", "claude-5h"),
             compactIds(snapshot, hidden = defaultHidden + "grok-weekly-credits")
         )
     }
@@ -1511,7 +1511,7 @@ class QuotaRepositoryImplTest {
         val snapshot = SeedData.createSeedSnapshot()
 
         assertEquals(
-            listOf("gemini-argon-wtu-weekly", "opencode-rolling", "grok-weekly-credits", "gemini-5h"),
+            listOf("gemini-argon-wtu-weekly", "opencode-rolling", "grok-weekly-credits", "claude-weekly"),
             compactIds(snapshot, hidden = defaultHidden, pinned = "3p-5h", compact = null)
         )
     }
@@ -1570,7 +1570,9 @@ class QuotaRepositoryImplTest {
             "3p-weekly",
             "opencode-rolling",
             "opencode-weekly",
-            "opencode-monthly"
+            "opencode-monthly",
+            "claude-5h",
+            "claude-weekly"
         )
 
         // Equal percentages: grok-weekly-credits must still win over the legacy bucket.
@@ -1625,7 +1627,7 @@ class QuotaRepositoryImplTest {
     fun testResolveWideProviderGroupsOrdersProvidersAndBucketsCanonically() {
         val groups = SeedData.createSeedSnapshot().resolveWideProviderGroups(defaultHidden)
 
-        assertEquals(listOf("ANTIGRAVITY", "OPENCODE GO", "GROK"), groups.map { it.title })
+        assertEquals(listOf("ANTIGRAVITY", "OPENCODE GO", "GROK", "CLAUDE"), groups.map { it.title })
         assertEquals(
             listOf("gemini-argon-wtu-weekly", "gemini-5h", "gemini-weekly"),
             groups[0].items.map { it.id }
@@ -1638,9 +1640,14 @@ class QuotaRepositoryImplTest {
             listOf("grok-weekly-credits"),
             groups[2].items.map { it.id }
         )
+        assertEquals(
+            listOf("claude-5h", "claude-weekly"),
+            groups[3].items.map { it.id }
+        )
         assertEquals("Argon Weekly", groups[0].items.first().shortWideRowLabel)
         assertEquals("350m TTL", groups[2].oauthLeaseLabel)
         assertNull(groups[0].oauthLeaseLabel)
+        assertNull(groups[3].oauthLeaseLabel)
     }
 
     @Test
@@ -1648,7 +1655,7 @@ class QuotaRepositoryImplTest {
         val snapshot = SeedData.createSeedSnapshot()
         val groups = snapshot.resolveWideProviderGroups(defaultHidden)
 
-        assertEquals(3, groups.size)
+        assertEquals(4, groups.size)
         assertEquals(
             listOf("gemini-argon-wtu-weekly", "gemini-5h", "gemini-weekly"),
             groups[0].items.map { it.id }
@@ -1670,6 +1677,7 @@ class QuotaRepositoryImplTest {
         assertEquals(2.0, grokItem.productBreakdown[2].usagePercent, 0.001)
         assertTrue(groups[0].items.all { it.productBreakdown.isEmpty() })
         assertTrue(groups[1].items.all { it.productBreakdown.isEmpty() })
+        assertTrue(groups[3].items.all { it.productBreakdown.isEmpty() })
     }
 
     @Test
@@ -1700,7 +1708,7 @@ class QuotaRepositoryImplTest {
 
         val groups = snapshot.resolveWideProviderGroups(defaultHidden + agyBucketIds)
 
-        assertEquals(listOf("OPENCODE GO", "GROK"), groups.map { it.title })
+        assertEquals(listOf("OPENCODE GO", "GROK", "CLAUDE"), groups.map { it.title })
     }
 
     @Test

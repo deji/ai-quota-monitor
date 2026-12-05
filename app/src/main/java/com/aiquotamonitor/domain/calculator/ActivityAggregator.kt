@@ -23,10 +23,12 @@ data class ActivityCell(
     val agyDelta: Double,
     val openCodeDelta: Double,
     val grokDelta: Double,
+    val claudeDelta: Double,
     val intensityLevel: Int,
     val agyDots: Int,
     val openCodeDots: Int,
     val grokDots: Int,
+    val claudeDots: Int,
     val hasWallHit: Boolean,
     val hasReset: Boolean,
     val dominantProviderId: String?
@@ -141,6 +143,7 @@ object ActivityAggregator {
         var agyDelta = 0.0
         var openCodeDelta = 0.0
         var grokDelta = 0.0
+        var claudeDelta = 0.0
 
         bin.deltas.forEach { (bucketId, delta) ->
             if (bucketId !in relevantBucketIds || delta <= 0.0) return@forEach
@@ -148,10 +151,11 @@ object ActivityAggregator {
                 "agy" -> agyDelta += delta
                 "opencode" -> openCodeDelta += delta
                 "grok" -> grokDelta += delta
+                "claude" -> claudeDelta += delta
             }
         }
 
-        val totalDelta = agyDelta + openCodeDelta + grokDelta
+        val totalDelta = agyDelta + openCodeDelta + grokDelta + claudeDelta
         val hasWallHit = bin.wallHits.any { it in relevantBucketIds }
         val hasReset = bin.resets.any { it in relevantBucketIds }
 
@@ -167,13 +171,15 @@ object ActivityAggregator {
             agyDelta = roundToTenth(agyDelta),
             openCodeDelta = roundToTenth(openCodeDelta),
             grokDelta = roundToTenth(grokDelta),
+            claudeDelta = roundToTenth(claudeDelta),
             intensityLevel = 0,
             agyDots = 0,
             openCodeDots = 0,
             grokDots = 0,
+            claudeDots = 0,
             hasWallHit = hasWallHit,
             hasReset = hasReset,
-            dominantProviderId = dominantProvider(agyDelta, openCodeDelta, grokDelta)
+            dominantProviderId = dominantProvider(agyDelta, openCodeDelta, grokDelta, claudeDelta)
         )
     }
 
@@ -192,27 +198,30 @@ object ActivityAggregator {
             agy = cell.agyDelta,
             openCode = cell.openCodeDelta,
             grok = cell.grokDelta,
+            claude = cell.claudeDelta,
             peak = peakDelta
         )
         return cell.copy(
             intensityLevel = level,
             agyDots = dots[0],
             openCodeDots = dots[1],
-            grokDots = dots[2]
+            grokDots = dots[2],
+            claudeDots = dots[3]
         )
     }
 
     /**
-     * Partition up to ten LED dots across the three providers. A provider only
+     * Partition up to ten LED dots across the providers. A provider only
      * receives dots when it burned something in the bin, and the busiest
      * provider always keeps at least one.
      */
-    private fun providerDots(agy: Double, openCode: Double, grok: Double, peak: Double): IntArray {
-        if (peak <= 0.0) return intArrayOf(0, 0, 0)
+    private fun providerDots(agy: Double, openCode: Double, grok: Double, claude: Double, peak: Double): IntArray {
+        if (peak <= 0.0) return intArrayOf(0, 0, 0, 0)
         val dots = intArrayOf(
             dotsFor(agy, peak),
             dotsFor(openCode, peak),
-            dotsFor(grok, peak)
+            dotsFor(grok, peak),
+            dotsFor(claude, peak)
         )
         while (dots.sum() > MAX_LED_DOTS) {
             val largest = dots.indices.maxByOrNull { dots[it] } ?: break
@@ -227,11 +236,12 @@ object ActivityAggregator {
         return max(1, ((value / peak) * MAX_LED_DOTS).roundToInt())
     }
 
-    private fun dominantProvider(agy: Double, openCode: Double, grok: Double): String? {
+    private fun dominantProvider(agy: Double, openCode: Double, grok: Double, claude: Double): String? {
         val ranked = listOf(
             "agy" to agy,
             "opencode" to openCode,
-            "grok" to grok
+            "grok" to grok,
+            "claude" to claude
         ).filter { it.second > 0.0 }
         if (ranked.isEmpty()) return null
         return ranked.maxByOrNull { it.second }?.first

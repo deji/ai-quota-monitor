@@ -58,9 +58,12 @@ fun SelectedPoolStrip(
         ?: providerForBucket(snapshot, selectedBucketId)
     val effectiveBucketId = selectedBucketId?.takeIf { it !in hiddenBucketIds }
 
+    val claudeProvider = snapshot.providers.firstOrNull { normalizeProviderId(it.id) == "claude" }
+    val claudeIsStale = claudeProvider?.status == "stale"
+
     val selectedBucket: QuotaBucket? = when {
         effectiveBucketId != null -> snapshot.findBucket(effectiveBucketId)
-        providerId != null -> visibleBuckets
+        providerId != null && providerId != "claude" -> visibleBuckets
             .filter { providerForBucket(snapshot, it.id) == providerId }
             .minByOrNull { it.remainingPercent }
         else -> null
@@ -77,6 +80,92 @@ fun SelectedPoolStrip(
             shape = RoundedCornerShape(22.dp)
         )
         .padding(horizontal = 14.dp, vertical = 12.dp)
+
+    if (effectiveBucketId == null && providerId == "claude") {
+        val claudeOrder = listOf("claude-5h", "claude-weekly")
+        val claudeBuckets = visibleBuckets
+            .filter { providerForBucket(snapshot, it.id) == "claude" }
+            .sortedBy { bucket -> claudeOrder.indexOf(bucket.id).let { if (it < 0) Int.MAX_VALUE else it } }
+            .take(2)
+        Column(
+            modifier = baseModifier,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "CLAUDE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ChronoClaude,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.6.sp
+                )
+                Text(
+                    text = if (claudeIsStale) {
+                        formatStaleSyncHint(claudeProvider?.sourceCheckedAt, nowEpochMs)
+                    } else {
+                        "5h & Weekly (via T3 Code)"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = if (claudeIsStale) QuotaAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (claudeIsStale) FontWeight.SemiBold else FontWeight.Normal,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (claudeBuckets.isEmpty()) {
+                Text(
+                    text = "Claude pools are hidden or unavailable.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                claudeBuckets.forEach { bucket ->
+                    val resetText = bucket.formatResetCountdown(nowEpochMs).ifBlank { "—" }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onOpenDetails(bucket) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(5.dp)
+                                .height(20.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(ChronoClaude)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = bucket.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${bucket.displayPercent(polarity).roundToInt()}% ${polarityLabel(polarity)} · resets in $resetText",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 10.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
 
     if (selectedBucket == null) {
         val tightest = visibleBuckets.sortedBy { it.remainingPercent }.take(2)
@@ -134,7 +223,7 @@ fun SelectedPoolStrip(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${bucket.displayPercent(polarity).roundToInt()}% ${polarityLabel(polarity)} · resets in ${bucket.formatResetCountdown(nowEpochMs)}",
+                                text = "${bucket.displayPercent(polarity).roundToInt()}% ${polarityLabel(polarity)} · resets in ${bucket.formatResetCountdown(nowEpochMs).ifBlank { "—" }}",
                                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 10.sp,
@@ -216,6 +305,10 @@ fun SelectedPoolStrip(
     val displayPercent = selectedBucket.displayPercent(polarity)
     val complement = 100.0 - displayPercent
     val isPinned = selectedBucket.id == pinnedBucketId
+    val selectedProviderObj = snapshot.providers.firstOrNull {
+        it.buckets.any { bucket -> bucket.id == selectedBucket.id }
+    }
+    val selectedProviderStale = selectedProviderObj?.status == "stale"
 
     Column(
         modifier = baseModifier.clickable { onOpenDetails(selectedBucket) },
@@ -226,14 +319,32 @@ fun SelectedPoolStrip(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "${providerWedgeLabel(providerId)} • ${selectedBucket.shortWindowLabel().uppercase()}",
-                style = MaterialTheme.typography.labelSmall,
-                color = providerHue(providerId),
-                fontWeight = FontWeight.Bold,
-                fontSize = 9.sp,
-                letterSpacing = 0.6.sp
-            )
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${providerWedgeLabel(providerId)} • ${selectedBucket.shortWindowLabel().uppercase()}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = providerHue(providerId),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1
+                )
+                if (selectedProviderStale) {
+                    Text(
+                        text = formatStaleSyncHint(selectedProviderObj?.sourceCheckedAt, nowEpochMs),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = QuotaAmber,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             PinButton(
                 isPinned = isPinned,
                 onClick = { onSetPinnedBucket(if (isPinned) null else selectedBucket.id) }
@@ -272,7 +383,7 @@ fun SelectedPoolStrip(
         }
 
         Text(
-            text = "${siblingContext(selectedBucket)} · resets in ${selectedBucket.formatResetCountdown(nowEpochMs)}",
+            text = "${siblingContext(selectedBucket)} · resets in ${selectedBucket.formatResetCountdown(nowEpochMs).ifBlank { "—" }}",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontSize = 10.sp,
@@ -360,5 +471,21 @@ private fun siblingContext(bucket: QuotaBucket): String = when (bucket.id) {
     "3p-5h", "3p-weekly" -> "Standby · Claude & GPT 3P"
     "opencode-rolling", "opencode-weekly", "opencode-monthly" -> "Builder · OpenCode Go"
     "grok-weekly-credits" -> "Reviewer · Unified credits"
+    "claude-5h", "claude-weekly" -> "Claude · via T3 Code"
     else -> bucket.group
+}
+
+internal fun formatStaleSyncHint(sourceCheckedAt: String?, nowEpochMs: Long): String {
+    val checked = parseInstantOrNull(sourceCheckedAt) ?: return "stale · synced unknown"
+    val seconds = java.time.Duration
+        .between(checked, java.time.Instant.ofEpochMilli(nowEpochMs))
+        .seconds
+        .coerceAtLeast(0L)
+    val relative = when {
+        seconds < 60L -> "just now"
+        seconds < 3600L -> "${seconds / 60L}m ago"
+        seconds < 86_400L -> "${seconds / 3600L}h ago"
+        else -> "${seconds / 86_400L}d ago"
+    }
+    return "stale · synced $relative"
 }
