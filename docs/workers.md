@@ -68,10 +68,11 @@ change and deploys in the same turn:
   LaunchAgent's own checkout (its plist `WorkingDirectory`, not your worktree)
   to `origin/main`, restarts the agent and waits for `/v1/health`. Never use a
   bare `launchctl kickstart`: it restarts whatever that checkout last had.
-- `app/` changed: stop any local emulator (`adb -s emulator-5554 emu kill`), then
-  run `./scripts/deploy-pixel8pro.sh` from a checkout at the merged `HEAD`. It
-  rebuilds `assembleDebug`, and fails unless the installed `versionName` is
-  `1.1.0-<HEAD short SHA>` and the app has a pid after launch.
+- `app/` changed: run `./scripts/deploy-pixel8pro.sh --phone` from a checkout at
+  the merged `HEAD`. It rebuilds `assembleDebug`, and fails unless the installed
+  `versionName` is `1.1.0-<HEAD short SHA>` and the app has a pid after launch.
+  `--phone` never resolves to an `emulator-*` serial, so a running emulator can
+  stay up.
 - If it fails with `SSLV3_ALERT_CERTIFICATE_UNKNOWN`, ask the owner for the
   6-digit Wireless Debugging pairing code. If the phone does not answer at all
   (`arp -n` shows `(incomplete)`), ask the owner to wake it. Never substitute
@@ -91,13 +92,14 @@ change and deploys in the same turn:
 - Emulator evidence uses the headless local ARM64 AVD `Pixel_8_Pro_Virtual`
   (`emulator-5554`, created with `avdmanager create avd -n Pixel_8_Pro_Virtual
   -d pixel_8_pro`): `orca emulator attach Pixel_8_Pro_Virtual`,
-  `orca emulator ax --device emulator-5554`, and
-  `adb -s emulator-5554 exec-out screencap -p`. Install and launch with
+  `orca emulator ax --device emulator-5554`. Install and launch with
   `./scripts/deploy-pixel8pro.sh --emulator` (it starts `MainActivity`
-  explicitly; `adb shell monkey` may leave the launcher in front). Save captures outside the repo
-  and stop the emulator before a deploy. Always pass `-s emulator-5554`: the
-  owner's Pixel is often attached over wireless debugging, and a bare
-  `adb install` after the emulator exits lands on the phone.
+  explicitly; `adb shell monkey` may leave the launcher in front) and capture
+  with `./scripts/deploy-pixel8pro.sh --emulator --screenshot <png>`, saved
+  outside the repo. Don't type raw `adb install`/`screencap`: the script refuses
+  to run without `--phone`, `--emulator` or `--device`, and `--emulator` fails
+  rather than fall back to the owner's wireless-attached Pixel
+  (`collector/tests/test_deploy_scripts.py`, issue #38).
 - `git config core.hooksPath .githooks` must be set in every worktree. The
   pre-commit hook reads `.agent-workflow.conf` and runs every executable in
   `.githooks/pre-commit.d/`; the pre-push hook additionally runs every

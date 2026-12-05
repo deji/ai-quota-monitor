@@ -195,27 +195,26 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
 Once your Pixel 8 Pro has Wireless Debugging enabled (and is paired with this Mac) or is connected via USB-C, run:
 
 ```bash
-# Rebuilds the debug APK at HEAD, auto-discovers paired Wireless ADB over Bonjour (_adb-tls-connect._tcp)
-# if not yet connected, installs, launches, and fails unless the installed versionName matches HEAD
-# and the app is running:
-./scripts/deploy-pixel8pro.sh
+# A target is always required; the script never picks a device on its own.
+# Deploy to the phone: rebuilds the debug APK at HEAD, auto-discovers paired Wireless ADB over
+# Bonjour (_adb-tls-connect._tcp) if not yet connected, installs, launches, and fails unless the
+# installed versionName matches HEAD and the app is running. Emulators are never chosen:
+./scripts/deploy-pixel8pro.sh --phone
 
-# Or deploy specifically to a local virtual emulator (e.g. Pixel_8_Pro_Virtual / emulator-5554):
+# Or the single running local emulator (e.g. Pixel_8_Pro_Virtual / emulator-5554); never the phone:
 ./scripts/deploy-pixel8pro.sh --emulator
 
-# Or target a specific ADB serial when multiple devices are attached:
+# Or an explicit ADB serial:
 ./scripts/deploy-pixel8pro.sh --device <serial>
 
+# Capture the target's screen without building or installing:
+./scripts/deploy-pixel8pro.sh --emulator --screenshot /tmp/aqm-shot.png
+
 # Or build and install the signed Release APK:
-./scripts/deploy-pixel8pro.sh --release
+./scripts/deploy-pixel8pro.sh --phone --release
 ```
 
-Or manually via `adb`:
-
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.aiquotamonitor/.ui.MainActivity
-```
+Use this script for every install, launch and screenshot rather than raw `adb`: an untargeted `adb install` lands on whatever happens to be attached (issue #38).
 
 To verify the adaptive launcher icon in both modes on a local emulator, swipe up to the app drawer for the standard icon, then enable **Wallpaper & style → Themed icons** and drag the app onto the home screen for the Material You monochrome rendering (the app drawer can keep a stale full-color cache).
 
