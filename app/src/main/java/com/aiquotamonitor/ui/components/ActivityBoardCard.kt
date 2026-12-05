@@ -343,6 +343,7 @@ private fun ledCallout(cell: ActivityCell): String {
         if (cell.agyDelta > 0.0) add("AGY -${cell.agyDelta.roundToInt()}%")
         if (cell.openCodeDelta > 0.0) add("OC -${cell.openCodeDelta.roundToInt()}%")
         if (cell.grokDelta > 0.0) add("GRK -${cell.grokDelta.roundToInt()}%")
+        if (cell.claudeDelta > 0.0) add("CLD -${cell.claudeDelta.roundToInt()}%")
     }
     val range = timeRangeLabel(cell)
     val body = if (parts.isEmpty()) "no burn" else parts.joinToString(" · ")
@@ -412,11 +413,12 @@ private fun LedSpectrum(
                 val provider = selectedProviderId ?: cell.dominantProviderId
                 val hue = providerHue(provider)
                 val litCount = when {
-                    selectedProviderId == null -> cell.agyDots + cell.openCodeDots + cell.grokDots
+                    selectedProviderId == null -> cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
                     selectedProviderId == "agy" -> cell.agyDots
                     selectedProviderId == "opencode" -> cell.openCodeDots
                     selectedProviderId == "grok" -> cell.grokDots
-                    else -> cell.agyDots + cell.openCodeDots + cell.grokDots
+                    selectedProviderId == "claude" -> cell.claudeDots
+                    else -> cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
                 }.coerceIn(0, DOT_ROWS)
 
                 // Base track dots.
@@ -429,7 +431,7 @@ private fun LedSpectrum(
                     )
                 }
 
-                // Provider dot stack, bottom-up (cyan -> violet -> emerald in All mode).
+                // Provider dot stack, bottom-up (cyan -> violet -> emerald -> coral in All mode).
                 if (selectedProviderId == null) {
                     drawProviderStack(
                         centerX = centerX,
@@ -454,6 +456,14 @@ private fun LedSpectrum(
                         startRow = cell.agyDots + cell.openCodeDots,
                         count = cell.grokDots,
                         color = QuotaEmerald
+                    )
+                    drawProviderStack(
+                        centerX = centerX,
+                        rowHeight = rowHeight,
+                        dotRadius = dotRadius,
+                        startRow = cell.agyDots + cell.openCodeDots + cell.grokDots,
+                        count = cell.claudeDots,
+                        color = ChronoClaude
                     )
                 } else {
                     drawProviderStack(

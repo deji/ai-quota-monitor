@@ -421,13 +421,15 @@ data class QuotaSnapshot(
         "agy" -> 0
         "opencode_go", "opencode" -> 1
         "grok" -> 2
-        else -> 3
+        "claude" -> 3
+        else -> 4
     }
 
     private fun providerGroupTitle(provider: ProviderQuota): String = when (provider.id.lowercase()) {
         "agy" -> "ANTIGRAVITY"
         "opencode_go", "opencode" -> "OPENCODE GO"
         "grok" -> "GROK"
+        "claude" -> "CLAUDE"
         else -> provider.displayName.uppercase().ifBlank { provider.id.uppercase() }
     }
 
@@ -443,6 +445,7 @@ data class QuotaSnapshot(
         "agy" -> listOf("gemini-argon-wtu-weekly", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")
         "opencode_go", "opencode" -> listOf("opencode-rolling", "opencode-weekly", "opencode-monthly")
         "grok" -> listOf("grok-weekly-credits")
+        "claude" -> listOf("claude-5h", "claude-weekly")
         else -> emptyList()
     }
 
@@ -515,6 +518,7 @@ data class QuotaSnapshot(
             "agy" -> "AGY"
             "opencode", "opencode_go" -> "OPENCODE"
             "grok" -> "GROK"
+            "claude" -> "CLAUDE"
             else -> provider?.id?.uppercase() ?: "QUOTA"
         }
     }

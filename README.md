@@ -1,15 +1,15 @@
 # AI Quota Monitor
 
-A high-craft, **100% native Android application** (Kotlin + Jetpack Compose, Material You Dynamic Color + Material 3 Expressive, zero WebViews) and companion macOS quota-collection daemon for monitoring AI model subscription quotas, rolling/weekly/monthly reset windows, and burn-rate velocity across coding-agent subscriptions (`agy` / Antigravity, `opencode go`, and `grok` Build CLI) on a **Pixel 8 Pro** (Android 14–16, `minSdk = 34`, `targetSdk = 36`).
+A high-craft, **100% native Android application** (Kotlin + Jetpack Compose, Material You Dynamic Color + Material 3 Expressive, zero WebViews) and companion macOS quota-collection daemon for monitoring AI model subscription quotas, rolling/weekly/monthly reset windows, and burn-rate velocity across coding-agent subscriptions (`agy` / Antigravity, `opencode go`, `grok` Build CLI, and `claude` via T3 Code) on a **Pixel 8 Pro** (Android 14–16, `minSdk = 34`, `targetSdk = 36`).
 
 ---
 
 ## Features & Architecture
 
 - **Hybrid Master Native Compose UI**:
-  - **Bank 3 360° Segmented Quota Chronograph**: A native Compose `Canvas` dial with three provider halo arcs (`AGY`, `OpenCode`, `Grok`), 36 mechanical bezel ticks, and one permanent health-coloured wedge per pool in the exact `resolveWideProviderGroups` order used by the 4x3 Glance widget. Tap a wedge to isolate it (with local wall-clock reset time) or tap the centre to return to `All Providers`.
-  - **Selected Pool Strip**: A single fixed-height contextual command card beneath the dial (never a duplicate 9-tile grid) showing the tightest pools, a tapped AGY/OpenCode pool with `★ Pin`, or Grok's stacked product breakdown with `⚡ Grok` Smart Prime; tapping it opens `BucketDetailSheet`.
-  - **Wildcard Hybrid Activity Board**: `5h | 24h | 7d | 30d` historical activity that defaults to the 10-dot LED Burst Spectrum for short horizons and the Adaptive GitHub Quilt for multi-day horizons (`↺` reset glyphs, coral wall-hit dots, provider-tinted 5-level intensity, and a floating callout). It filters to the tapped wedge or legend provider and synthesises honestly from `history` when the collector has not emitted `activity` yet.
+  - **Bank 3 360° Segmented Quota Chronograph**: A native Compose `Canvas` dial with four provider halo arcs (`AGY`, `OpenCode`, `Grok`, `Claude` in coral `#F08A5D`), 36 mechanical bezel ticks, and one permanent health-coloured wedge per pool in the exact `resolveWideProviderGroups` order used by the 4x3 Glance widget. Tap a wedge to isolate it (with local wall-clock reset time) or tap the centre to return to `All Providers`.
+  - **Selected Pool Strip**: A single fixed-height contextual command card beneath the dial (never a duplicate grid) showing the tightest pools, a tapped AGY/OpenCode pool with `★ Pin`, Claude's 5h & 7d pools (with a `"stale · synced …"` hint when `status == "stale"`), or Grok's stacked product breakdown with `⚡ Grok` Smart Prime; tapping it opens `BucketDetailSheet`.
+  - **Wildcard Hybrid Activity Board**: `5h | 24h | 7d | 30d` historical activity that defaults to the 10-dot LED Burst Spectrum for short horizons and the Adaptive GitHub Quilt for multi-day horizons (`↺` reset glyphs, coral wall-hit dots, provider-tinted 5-level intensity, and a floating callout). It filters to the tapped wedge or legend provider (`AGY`, `OpenCode`, `Grok`, `Claude`) and synthesises honestly from `history` when the collector has not emitted `activity` yet.
   - **Two-Tab Navigation**: `Quotas` (the Chronograph + Activity Board dashboard) and `Widgets & Sync`; the retired Burn Velocity screen remains as a component but no longer occupies bottom navigation.
   - **Lifecycle-Aware Foreground Auto-Sync & Live Snapshot Age**: Polls every 60s while the app is `STARTED` (30s resume debounce, single-flight `syncMutex`, skipped while priming, unconfigured, or already syncing) and appends a non-blocking `· 3m old` age suffix driven by a local 30s clock in the fixed-width Dashboard status pill and Sync Hub card. The status pill swaps its leading dot for an in-place spinner so refresh never reflows the label.
   - **Interactive Detail & Sync Modal Sheets**: Tap a chronograph wedge's command strip, or a Grok shared-pool contributor (`Grok Bot`, `Grok Build`, `Cursor`) to open the factual `BucketDetailSheet` (remaining/used, reset countdown, exact local reset time, window type, and recorded history only), or tap the connection status badge to open `SyncHubSheet` (which displays the deployed semantic build version `v1.1.0-<4-char-git-sha>` at the bottom).
@@ -69,6 +69,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s collector/tests -v
    ```bash
    python3 -m collector collect --json
    ```
+   *(Claude subscription quotas are read automatically and read-only from T3 Code's `~/.t3/caches/claudeAgent.json` cache — no extra setup or Claude Code hook is needed beyond running T3 Code.)*
 
 3. **Run the Collector Daemon Interactively (Bound to Tailscale IP or Loopback)**:
    ```bash
@@ -279,7 +280,7 @@ All bugs and features follow the mandatory **GitHub Issue-First Workflow** (agen
 | :--- | :--- |
 | [`AGENTS.md`](AGENTS.md) | Agent instructions, hard rules, repo layout, and progressive-discovery map |
 | [`docs/plan.md`](docs/plan.md) | Authoritative system & Android architecture, security boundaries, and delivery roadmap |
-| [`docs/providers.md`](docs/providers.md) | Upstream wire specs (`agy`, `opencode go`, `grok`), v1 snapshot schema, and v1 AES-256-GCM envelope spec |
+| [`docs/providers.md`](docs/providers.md) | Upstream wire specs (`agy`, `opencode go`, `grok`, `claude`), v1 snapshot schema, and v1 AES-256-GCM envelope spec |
 | [`docs/lessons.md`](docs/lessons.md) | Engineering lessons, cross-boundary invariants, and historical bug post-mortems (`COL-*`, `APP-*`, `SYS-*`) |
 | [`docs/design/README.md`](docs/design/README.md) | Google Stitch 3-set + Hybrid Master prototype workflow, [`DESIGN.md`](.stitch/DESIGN.md), and Compose mapping |
 | [`docs/workers.md`](docs/workers.md) | T3 Code & Orca multi-agent orchestration playbook (`agy` Argon Medium planner + quota-aware `opencode2`/Flash 3.8 implementer + `grok` 4.7 Medium reviewer), issue attribution, agent commits, and the title gate |

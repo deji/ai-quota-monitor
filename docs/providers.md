@@ -104,6 +104,49 @@ Running `quota.py` and `python3 -m collector collect --json` on the live host co
 
 ---
 
+### 2.4 `claude` (Claude subscription) — T3 Code provider cache
+
+- **Cache Source**: `~/.t3/caches/claudeAgent.json` (read-only; overridable via constructor `cache_path` or env `AQM_CLAUDE_T3_CACHE`).
+- **Secret Isolation**: The cache file contains other top-level keys (including `auth`) that may hold OAuth tokens or account metadata. `ClaudeProvider.collect()` extracts **only** `usageLimits.checkedAt` and known fields from `usageLimits.windows` (`id`, `kind`, `label`, `windowDurationMins`, `usedPercent`, `resetsAt`), and never copies, logs, returns, or embeds raw file contents in error messages.
+- **Synthetic Wire Shape**:
+  ```json
+  {
+    "usageLimits": {
+      "checkedAt": "2026-01-01T00:00:00.000Z",
+      "windows": [
+        {
+          "id": "five_hour",
+          "kind": "session",
+          "label": "Session",
+          "windowDurationMins": 300,
+          "usedPercent": 22,
+          "resetsAt": "2026-01-01T03:00:00.000Z"
+        },
+        {
+          "id": "seven_day",
+          "kind": "weekly",
+          "label": "Weekly",
+          "windowDurationMins": 10080,
+          "usedPercent": 24,
+          "resetsAt": "2026-01-03T00:00:00.000Z"
+        }
+      ]
+    }
+  }
+  ```
+- **Upstream Origin & Headless Finding**:
+  - Upstream data comes from Claude Code's documented status-line `rate_limits` schema ([Claude Code status line docs](https://code.claude.com/docs/en/statusline)) and the headless stream-json `rate_limit_event` (`unifiedWindows.five_hour` / `seven_day`).
+  - **Verified headless finding**: `statusLine` configured via `--settings` does **not** run in headless `claude -p` or `--output-format stream-json` sessions (such as sessions launched by T3 Code). T3 Code consumes the stream-json `rate_limit_event` directly and writes `usageLimits` into `~/.t3/caches/claudeAgent.json`, so reading that cache captures updates whenever T3 Code runs Claude with zero changes to `~/.claude`.
+- **Conditions & Fail-Closed Rules**:
+  - `usageLimits` appears only for `claude.ai` Pro/Max/Ultra subscribers after the first API response; either window (`five_hour`, `seven_day`) may be independently absent, and unknown window IDs are ignored.
+  - The cache refreshes only while T3 Code runs Claude.
+  - `collect()` fails closed with explicit status reasons: `cache_missing` (file absent), `not_subscribed` (`usageLimits` absent or null), or `format_changed` (invalid JSON or `windows` not a list).
+  - Non-numeric `usedPercent` values (including booleans) are skipped; valid values are clamped to `[0, 100]` with `remainingPercent = 100 - usedPercent`.
+- **Reset Rule**: Any window whose `resetsAt` is at or before `now` is emitted as reset (`usedPercent = 0.0`, `remainingPercent = 100.0`, `resetsAt = null`).
+- **Staleness Rule**: When `checkedAt` is missing, unparseable, or older than 30 minutes (`CLAUDE_CACHE_STALE_SECONDS = 1800`), the provider emits `status = "stale"` (carrying `sourceCheckedAt` when valid), **keeps** its parsed buckets for display, and skips recording readings to SQLite so frozen values do not flatten burn rates or emit false activity deltas.
+
+---
+
 ## 3. Normalized Quota Snapshot Schema (`v1`)
 
 All collector endpoints (`GET /v1/quota`, `POST /v1/quota/refresh`, `POST /v1/grok/prime`, `POST /v1/config/active-hours`) and the decrypted Gist Relay payload emit this canonical JSON document (with `host` scrubbed to `"collector"`):
@@ -195,6 +238,45 @@ All collector endpoints (`GET /v1/quota`, `POST /v1/quota/refresh`, `POST /v1/gr
             { "product": "GrokBuild", "label": "Grok Build", "usagePercent": 4.0 },
             { "product": "Cursor", "label": "Cursor", "usagePercent": 2.0 }
           ]
+        }
+      ]
+    },
+    {
+      "id": "claude",
+      "displayName": "Claude",
+      "subtitle": "5h & Weekly (via T3 Code)",
+      "status": "ok",
+      "sourceCheckedAt": "2026-11-01T16:25:00Z",
+      "buckets": [
+        {
+          "id": "claude-5h",
+          "group": "Claude",
+          "label": "Claude 5h",
+          "windowType": "rolling",
+          "windowDurationHours": 5,
+          "remainingPercent": 78.0,
+          "usedPercent": 22.0,
+          "resetsAt": "2026-11-01T19:00:00Z",
+          "elapsedPercent": 45.0,
+          "paceDeltaPercent": -23.0,
+          "burnRatePerHour": 9.8,
+          "projectedRemainingAtReset": 53.5,
+          "status": "healthy"
+        },
+        {
+          "id": "claude-weekly",
+          "group": "Claude",
+          "label": "Claude 7d",
+          "windowType": "weekly",
+          "windowDurationHours": 168,
+          "remainingPercent": 76.0,
+          "usedPercent": 24.0,
+          "resetsAt": "2026-11-05T00:00:00Z",
+          "elapsedPercent": 52.4,
+          "paceDeltaPercent": -28.4,
+          "burnRatePerHour": 0.27,
+          "projectedRemainingAtReset": 54.6,
+          "status": "healthy"
         }
       ]
     }

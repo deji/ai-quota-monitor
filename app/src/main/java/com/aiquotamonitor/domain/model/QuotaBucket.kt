@@ -107,10 +107,12 @@ data class QuotaBucket(
         "opencode-rolling", "opencode-weekly", "opencode-monthly" -> "OPENCODE"
         "grok-weekly-credits" -> "GROK"
         "grok-bot-weekly" -> "GROK BOT"
+        "claude-5h", "claude-weekly" -> "CLAUDE"
         else -> when {
             id.startsWith("gemini") || id.startsWith("3p") -> "AGY"
             id.startsWith("opencode") -> "OPENCODE"
             id.startsWith("grok") -> "GROK"
+            id.startsWith("claude") -> "CLAUDE"
             else -> "QUOTA"
         }
     }
@@ -124,8 +126,9 @@ data class QuotaBucket(
         "3p-weekly",
         "opencode-weekly",
         "grok-weekly-credits",
-        "grok-bot-weekly" -> "7d Wk"
-        "gemini-5h", "3p-5h", "opencode-rolling" -> "5h Roll"
+        "grok-bot-weekly",
+        "claude-weekly" -> "7d Wk"
+        "gemini-5h", "3p-5h", "opencode-rolling", "claude-5h" -> "5h Roll"
         "opencode-monthly" -> "30d Mo"
         else -> "${windowDurationHours}h"
     }
@@ -144,6 +147,8 @@ data class QuotaBucket(
         "opencode-monthly" -> "Monthly Pool"
         "grok-weekly-credits" -> "Grok Weekly"
         "grok-bot-weekly" -> "Grok Bot Weekly"
+        "claude-5h" -> "Claude 5h"
+        "claude-weekly" -> "Claude 7d"
         else -> label
     }
 }

@@ -8,5 +8,6 @@ data class ProviderQuota(
     val displayName: String,
     val subtitle: String,
     val status: String,
-    val buckets: List<QuotaBucket>
+    val buckets: List<QuotaBucket>,
+    val sourceCheckedAt: String? = null
 )

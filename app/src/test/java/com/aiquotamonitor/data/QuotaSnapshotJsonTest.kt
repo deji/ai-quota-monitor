@@ -187,5 +187,70 @@ class QuotaSnapshotJsonTest {
         val grok = snapshot.findBucket("grok-weekly-credits")
         assertNotNull(grok)
         assertEquals(emptyList<String>(), grok!!.productBreakdown.map { it.product })
+        assertEquals(null, snapshot.providers.single().sourceCheckedAt)
+    }
+
+    @Test
+    fun testParseClaudeProviderWithSourceCheckedAt() {
+        val claudeJson = """
+        {
+          "schemaVersion": 1,
+          "capturedAt": "2026-01-01T00:10:00Z",
+          "host": "collector",
+          "providers": [
+            {
+              "id": "claude",
+              "displayName": "Claude",
+              "subtitle": "5h & Weekly (via T3 Code)",
+              "status": "stale",
+              "sourceCheckedAt": "2026-01-01T00:00:00Z",
+              "buckets": [
+                {
+                  "id": "claude-5h",
+                  "group": "Claude",
+                  "label": "Claude 5h",
+                  "windowType": "rolling",
+                  "windowDurationHours": 5,
+                  "remainingPercent": 78.0,
+                  "usedPercent": 22.0,
+                  "resetsAt": "2026-01-01T03:00:00Z",
+                  "status": "healthy"
+                },
+                {
+                  "id": "claude-weekly",
+                  "group": "Claude",
+                  "label": "Claude 7d",
+                  "windowType": "weekly",
+                  "windowDurationHours": 168,
+                  "remainingPercent": 76.0,
+                  "usedPercent": 24.0,
+                  "resetsAt": "2026-01-03T00:00:00Z",
+                  "status": "healthy"
+                }
+              ]
+            }
+          ]
+        }
+        """.trimIndent()
+
+        val snapshot = json.decodeFromString<QuotaSnapshot>(claudeJson)
+        val claude = snapshot.providers.single()
+        assertEquals("claude", claude.id)
+        assertEquals("stale", claude.status)
+        assertEquals("2026-01-01T00:00:00Z", claude.sourceCheckedAt)
+
+        val b5h = snapshot.findBucket("claude-5h")!!
+        assertEquals("CLAUDE", b5h.shortHeaderLabel())
+        assertEquals("5h Roll", b5h.shortWindowLabel())
+        assertEquals("Claude 5h", b5h.shortWideRowLabel())
+
+        val b7d = snapshot.findBucket("claude-weekly")!!
+        assertEquals("CLAUDE", b7d.shortHeaderLabel())
+        assertEquals("7d Wk", b7d.shortWindowLabel())
+        assertEquals("Claude 7d", b7d.shortWideRowLabel())
+
+        val wideGroup = snapshot.resolveWideProviderGroups().single()
+        assertEquals("CLAUDE", wideGroup.title)
+        assertEquals(listOf("claude-5h", "claude-weekly"), wideGroup.items.map { it.id })
     }
 }

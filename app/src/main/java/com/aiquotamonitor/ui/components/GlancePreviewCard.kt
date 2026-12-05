@@ -416,6 +416,7 @@ private fun WideProviderColumnPreview(
         "agy" -> Color(0xFF38BDF8)
         "opencode", "opencode_go" -> Color(0xFFA78BFA)
         "grok" -> EMERALD
+        "claude" -> Color(0xFFF08A5D)
         else -> SLATE
     }
 

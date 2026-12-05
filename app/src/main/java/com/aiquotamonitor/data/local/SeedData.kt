@@ -30,6 +30,9 @@ object SeedData {
         val openCodeMonthlyReset = now.plus(27, ChronoUnit.DAYS).toString()
         val grokWeeklyReset = now.plus(4, ChronoUnit.DAYS).plus(2, ChronoUnit.HOURS).toString()
         val grokTokenExpires = now.plus(5, ChronoUnit.HOURS).plus(50, ChronoUnit.MINUTES).toString()
+        val claude5hReset = now.plus(3, ChronoUnit.HOURS).plus(15, ChronoUnit.MINUTES).toString()
+        val claudeWeeklyReset = now.plus(2, ChronoUnit.DAYS).plus(14, ChronoUnit.HOURS).toString()
+        val claudeCheckedAt = now.minus(4, ChronoUnit.MINUTES).toString()
 
         val agyProvider = ProviderQuota(
             id = "agy",
@@ -210,6 +213,46 @@ object SeedData {
             )
         )
 
+        val claudeProvider = ProviderQuota(
+            id = "claude",
+            displayName = "Claude",
+            subtitle = "5h & Weekly (via T3 Code)",
+            status = "ok",
+            sourceCheckedAt = claudeCheckedAt,
+            buckets = listOf(
+                QuotaBucket(
+                    id = "claude-5h",
+                    group = "Claude",
+                    label = "Claude 5h",
+                    windowType = "rolling",
+                    windowDurationHours = 5,
+                    remainingPercent = 62.0,
+                    usedPercent = 38.0,
+                    resetsAt = claude5hReset,
+                    elapsedPercent = 35.0,
+                    paceDeltaPercent = 3.0,
+                    burnRatePerHour = 10.8,
+                    projectedRemainingAtReset = 26.9,
+                    status = "healthy"
+                ),
+                QuotaBucket(
+                    id = "claude-weekly",
+                    group = "Claude",
+                    label = "Claude 7d",
+                    windowType = "weekly",
+                    windowDurationHours = 168,
+                    remainingPercent = 39.0,
+                    usedPercent = 61.0,
+                    resetsAt = claudeWeeklyReset,
+                    elapsedPercent = 63.0,
+                    paceDeltaPercent = -2.0,
+                    burnRatePerHour = 0.58,
+                    projectedRemainingAtReset = 3.0,
+                    status = "healthy"
+                )
+            )
+        )
+
         val orcaRoles = listOf(
             OrcaRoleReadiness(
                 role = "PLANNER",
@@ -244,6 +287,8 @@ object SeedData {
             val openCodeWeeklyVal = 100.0 - (fraction * 2.0)
             val grokVal = 100.0 - (fraction * 55.0)
             val threePWeeklyVal = 65.0 - (fraction * 23.3)
+            val claude5hVal = 100.0 - (fraction * 38.0)
+            val claudeWeeklyVal = 85.0 - (fraction * 24.0)
 
             HistoryPoint(
                 capturedAt = pointTime,
@@ -256,7 +301,9 @@ object SeedData {
                     "opencode-monthly" to 99.0,
                     "grok-weekly-credits" to grokVal,
                     "3p-5h" to 100.0,
-                    "3p-weekly" to threePWeeklyVal
+                    "3p-weekly" to threePWeeklyVal,
+                    "claude-5h" to claude5hVal,
+                    "claude-weekly" to claudeWeeklyVal
                 )
             )
         }
@@ -274,7 +321,7 @@ object SeedData {
                 lastPrimedAt = now.minus(2, ChronoUnit.HOURS).toString()
             ),
             orcaRoles = orcaRoles,
-            providers = listOf(agyProvider, openCodeProvider, grokProvider),
+            providers = listOf(agyProvider, openCodeProvider, grokProvider, claudeProvider),
             history = historyPoints,
             activity = buildSeedActivity(now)
         )
@@ -323,16 +370,16 @@ object SeedData {
         2 -> SeedBinContent(mapOf("gemini-5h" to 4.2))
         3 -> SeedBinContent(mapOf("gemini-5h" to 8.7, "opencode-rolling" to 2.1))
         4 -> SeedBinContent(mapOf("gemini-5h" to 12.4, "opencode-rolling" to 5.3))
-        5 -> SeedBinContent(mapOf("gemini-5h" to 6.1, "opencode-rolling" to 3.0))
-        8 -> SeedBinContent(mapOf("opencode-rolling" to 4.4, "grok-weekly-credits" to 1.8))
+        5 -> SeedBinContent(mapOf("gemini-5h" to 6.1, "opencode-rolling" to 3.0, "claude-5h" to 4.5))
+        8 -> SeedBinContent(mapOf("opencode-rolling" to 4.4, "grok-weekly-credits" to 1.8, "claude-5h" to 3.2))
         11 -> SeedBinContent(mapOf("gemini-5h" to 7.6, "opencode-rolling" to 6.2))
         12 -> SeedBinContent(
             mapOf("gemini-5h" to 14.2, "opencode-rolling" to 3.1, "grok-weekly-credits" to 1.2),
             wallHits = listOf("gemini-5h")
         )
-        13 -> SeedBinContent(mapOf("gemini-5h" to 5.4))
+        13 -> SeedBinContent(mapOf("gemini-5h" to 5.4, "claude-5h" to 2.9))
         15 -> SeedBinContent(resets = listOf("gemini-5h"))
-        17 -> SeedBinContent(mapOf("opencode-rolling" to 8.3, "grok-weekly-credits" to 2.4))
+        17 -> SeedBinContent(mapOf("opencode-rolling" to 8.3, "grok-weekly-credits" to 2.4, "claude-5h" to 5.1))
         else -> SeedBinContent()
     }
 
@@ -341,14 +388,14 @@ object SeedData {
         5 -> SeedBinContent(mapOf("gemini-5h" to 6.5, "opencode-rolling" to 2.2))
         6 -> SeedBinContent(mapOf("gemini-5h" to 11.3, "opencode-rolling" to 4.8))
         7 -> SeedBinContent(mapOf("gemini-5h" to 9.1, "opencode-rolling" to 5.6, "grok-weekly-credits" to 2.3))
-        9 -> SeedBinContent(mapOf("gemini-5h" to 7.4, "opencode-rolling" to 3.2))
+        9 -> SeedBinContent(mapOf("gemini-5h" to 7.4, "opencode-rolling" to 3.2, "claude-5h" to 6.2))
         12 -> SeedBinContent(
             mapOf("gemini-5h" to 16.8, "opencode-rolling" to 6.4),
             wallHits = listOf("gemini-5h")
         )
         13 -> SeedBinContent(mapOf("gemini-5h" to 4.6, "opencode-rolling" to 2.9))
         14 -> SeedBinContent(resets = listOf("gemini-5h"))
-        16 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 5.1, "grok-weekly-credits" to 3.4))
+        16 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 5.1, "grok-weekly-credits" to 3.4, "claude-weekly" to 2.5))
         18 -> SeedBinContent(mapOf("opencode-weekly" to 4.7, "opencode-rolling" to 3.6))
         20 -> SeedBinContent(
             mapOf("grok-weekly-credits" to 13.2, "gemini-5h" to 3.1),
@@ -361,9 +408,9 @@ object SeedData {
     private fun seed7d(index: Int): SeedBinContent = when (index) {
         1 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 4.1, "opencode-weekly" to 2.2))
         3 -> SeedBinContent(mapOf("gemini-5h" to 12.6, "opencode-rolling" to 5.4))
-        5 -> SeedBinContent(mapOf("3p-weekly" to 3.8, "gemini-weekly" to 1.2))
+        5 -> SeedBinContent(mapOf("3p-weekly" to 3.8, "gemini-weekly" to 1.2, "claude-5h" to 4.1))
         7 -> SeedBinContent(mapOf("gemini-5h" to 8.2, "opencode-weekly" to 4.6))
-        9 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 7.3, "grok-weekly-credits" to 6.1))
+        9 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 7.3, "grok-weekly-credits" to 6.1, "claude-weekly" to 3.4))
         11 -> SeedBinContent(
             mapOf("gemini-5h" to 17.4, "opencode-rolling" to 7.2),
             wallHits = listOf("gemini-5h")
@@ -386,9 +433,9 @@ object SeedData {
         3 -> SeedBinContent(mapOf("gemini-5h" to 14.7, "opencode-rolling" to 6.1))
         5 -> SeedBinContent(mapOf("3p-weekly" to 8.3, "gemini-weekly" to 3.4))
         7 -> SeedBinContent(resets = listOf("opencode-weekly"))
-        8 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 5.1, "grok-weekly-credits" to 7.2))
+        8 -> SeedBinContent(mapOf("gemini-argon-wtu-weekly" to 5.1, "grok-weekly-credits" to 7.2, "claude-weekly" to 4.8))
         10 -> SeedBinContent(mapOf("gemini-5h" to 18.1, "opencode-rolling" to 8.4))
-        12 -> SeedBinContent(mapOf("gemini-weekly" to 6.8, "opencode-weekly" to 4.2))
+        12 -> SeedBinContent(mapOf("gemini-weekly" to 6.8, "opencode-weekly" to 4.2, "claude-5h" to 5.5))
         13 -> SeedBinContent(
             mapOf("grok-weekly-credits" to 16.3, "gemini-5h" to 5.9),
             wallHits = listOf("grok-weekly-credits")

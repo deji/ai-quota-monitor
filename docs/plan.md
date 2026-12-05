@@ -2,7 +2,7 @@
 
 ## 1. Vision & Quality Bar
 
-Build a **native Android application** (Kotlin + Jetpack Compose, **Material You Dynamic Color + Material 3 Expressive**, zero WebViews) tailored for the **Pixel 8 Pro** (120Hz LTPO OLED, edge-to-edge, Predictive Back) that gives instant, high-signal visibility into AI model quotas across the active coding-agent subscriptions (`agy` / Antigravity, `opencode go`, and `grok` Build CLI).
+Build a **native Android application** (Kotlin + Jetpack Compose, **Material You Dynamic Color + Material 3 Expressive**, zero WebViews) tailored for the **Pixel 8 Pro** (120Hz LTPO OLED, edge-to-edge, Predictive Back) that gives instant, high-signal visibility into AI model quotas across the active coding-agent subscriptions (`agy` / Antigravity, `opencode go`, `grok` Build CLI, and `claude` via T3 Code's local provider cache).
 
 Key pillars:
 - **100% Native Android (Zero WebViews)**: Material You Dynamic Color adapting to the Pixel 8 Pro wallpaper palette, Material 3 Expressive shapes (`28dp` squircle hero cards) and spring physics, custom Compose `Canvas` progress arcs with linear pace markers (`QuotaRadialArcGauge`), bezier sparkline burn-rate charts, and native **Jetpack Glance Home-Screen Widgets (`2x2` & `4x2`)**.
@@ -29,7 +29,7 @@ Key pillars:
 | # | Decision Area | Locked-In Architecture |
 | :--- | :--- | :--- |
 | **1** | **Data Transport** | **Mac Collector + Encrypted Gist Relay + Tailscale Live Refresh**. Collector runs on macOS (per-user login agent `com.aiquotamonitor.collector.plist` + background poll loop inside `collector serve`). `serve --host tailscale` waits for a Tailscale IPv4 and does not fall back to loopback. It serves authenticated HTTP on that address with a single-flight lock, publishes AES-256-GCM encrypted snapshots to GitHub Gist for offline-Mac resilience, and can POST an optional Healthchecks.io heartbeat. |
-| **2** | **Subscription Scope (v1)** | **Baseline Trio**: `agy` (Antigravity: Gemini 4 Argon, Gemini Pool (Neon/Hydrogen/3.8), Claude/GPT 3P), `opencode go` (DeepSeek 4.1 Flash — rolling/weekly/monthly), and `grok` (Grok Build CLI — Grok 4.7 weekly credits + on-demand/prepaid metadata). |
+| **2** | **Subscription Scope (v1+)** | **Active Quartet**: `agy` (Antigravity: Gemini 4 Argon, Gemini Pool (Neon/Hydrogen/3.8), Claude/GPT 3P), `opencode go` (DeepSeek 4.1 Flash — rolling/weekly/monthly), `grok` (Grok Build CLI — Grok 4.7 weekly credits + on-demand/prepaid metadata), and `claude` (Claude 5h & Weekly read-only from T3 Code's `~/.t3/caches/claudeAgent.json` cache — no setup required beyond running T3 Code). |
 | **3** | **Grok Token Priming** | **Smart Prime**: Primes expired or `<15m` tokens during active hours (`08:00–22:00`) or on explicit manual refresh; `POST /v1/grok/prime` forces an immediate prime and returns the full canonical `QuotaSnapshot`. Active hours are configurable in-app and synced to the Mac collector via `POST /v1/config/active-hours`. |
 | **4** | **Android Surfaces & Intelligence** | **Hybrid Master Dashboard** (`OrcaRoleReadinessStrip`, `HeroBottleneckCard` with `QuotaRadialArcGauge` & Target Pace Notch, `ProviderBentoRow`, `AntigravityBucketsCard`, persistent `TimeTravelScrubberDock` with `NOW → +1H → +4H → RESET`) + **`BucketDetailSheet` & `SyncHubSheet` Modal Bottom Sheets** + **Burn Velocity Tab** + **Native Jetpack Glance Home-Screen Widgets (`2x2` & `4x2`)**. |
 | **5** | **Visual Design Direction** | **Material You Dynamic Color + Material 3 Expressive**: Adapts dynamically to the Pixel 8 Pro system wallpaper palette (`dynamicDarkColorScheme` / `dynamicLightColorScheme`) paired with semantic status tokens (`#5CE196` Healthy, `#FFB951` Warning, `#FFB4AB` Critical) and tabular numerals (`tnum`). |
@@ -47,10 +47,12 @@ flowchart LR
         AGY["agy CLI (/usage)"]
         OC["opencode.db + Zen Go API"]
         GROK["~/.grok/auth.json + Grok Billing API"]
+        CLAUDE["~/.t3/caches/claudeAgent.json (read-only usageLimits)"]
         Collector["Quota Collector Daemon\n(Tailscale primary + optional LAN listener\nSingle-Flight Lock + SQLite History + Pace Engine)"]
         AGY --> Collector
         OC --> Collector
         GROK --> Collector
+        CLAUDE --> Collector
     end
 
     subgraph Relay["GitHub Gist Cloud Relay"]
