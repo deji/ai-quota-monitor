@@ -84,7 +84,9 @@ Debugging pairing code; never substitute the emulator for the real device.
   -d pixel_8_pro`): `orca emulator attach Pixel_8_Pro_Virtual`,
   `orca emulator ax --device emulator-5554`, and
   `adb -s emulator-5554 exec-out screencap -p`. Save captures outside the repo
-  and stop the emulator before a deploy.
+  and stop the emulator before a deploy. Always pass `-s emulator-5554`: the
+  owner's Pixel is often attached over wireless debugging, and a bare
+  `adb install` after the emulator exits lands on the phone.
 - `git config core.hooksPath .githooks` must be set in every worktree. The
   pre-commit hook reads `.agent-workflow.conf` and runs every executable in
   `.githooks/pre-commit.d/`; the pre-push hook additionally runs every
