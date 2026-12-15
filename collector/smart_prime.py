@@ -12,6 +12,13 @@ DEFAULT_GROK_AUTH_PATH = os.path.expanduser("~/.grok/auth.json")
 DEFAULT_GROK_BIN = "/opt/homebrew/bin/grok"
 
 
+def resolve_grok_bin(grok_bin: Optional[str] = None) -> Optional[str]:
+    """Resolve the grok CLI path: explicit path, PATH lookup, else Homebrew default."""
+    return grok_bin or shutil.which("grok") or (
+        DEFAULT_GROK_BIN if os.path.exists(DEFAULT_GROK_BIN) else None
+    )
+
+
 def _is_within_active_hours(
     now_local: datetime.datetime,
     start_str: str = "08:00",
@@ -117,13 +124,13 @@ def evaluate_smart_prime(
         sign_in_required = True
     elif should_prime:
         # Find grok binary
-        bin_path = grok_bin or shutil.which("grok") or (
-            DEFAULT_GROK_BIN if os.path.exists(DEFAULT_GROK_BIN) else None
-        )
+        bin_path = resolve_grok_bin(grok_bin)
         if bin_path and os.path.exists(bin_path):
             try:
+                # Official non-inference usage command refreshes/maintains the CLI session.
                 proc = subprocess.run(
-                    [bin_path, "-p", "reply with ok"],
+                    [bin_path, "usage", "--json"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=120,

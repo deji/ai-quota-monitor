@@ -215,242 +215,6 @@ class TestCollectorProviderParsers(unittest.TestCase):
         self.assertEqual(rolling["usedPercent"], 5.0)
         self.assertEqual(rolling["remainingPercent"], 95.0)
 
-    def test_grok_parser_standard(self):
-        fixture = {
-            "config": {
-                "currentPeriod": {
-                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
-                    "start": "2026-10-29T16:45:10.524836+00:00",
-                    "end": "2026-11-05T16:45:10.524836+00:00",
-                },
-                "creditUsagePercent": 3.0,
-                "onDemandCap": {"val": 0},
-                "onDemandUsed": {"val": 0},
-                "productUsage": [{"product": "GrokBuild", "usagePercent": 3.0}],
-                "isUnifiedBillingUser": True,
-                "prepaidBalance": {"val": 0},
-                "topUpMethod": "TOP_UP_METHOD_SAVED_PAYMENT_METHOD",
-                "billingPeriodStart": "2026-10-29T16:45:10.524836+00:00",
-                "billingPeriodEnd": "2026-11-05T16:45:10.524836+00:00",
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        grok = buckets[0]
-        self.assertEqual(grok["id"], "grok-weekly-credits")
-        self.assertEqual(grok["group"], "Grok Unified")
-        self.assertEqual(grok["label"], "Grok Weekly Credits")
-        self.assertEqual(grok["windowType"], "weekly")
-        self.assertEqual(grok["windowDurationHours"], 168.0)
-        self.assertEqual(grok["usedPercent"], 3.0)
-        self.assertEqual(grok["remainingPercent"], 97.0)
-        self.assertEqual(grok["resetsAt"], "2026-11-05T16:45:10.524836+00:00")
-        self.assertEqual(
-            grok["productBreakdown"],
-            [{"product": "GrokBuild", "label": "Grok Build", "usagePercent": 3.0}],
-        )
-
-    def test_grok_parser_single_unified_bucket_never_emits_bot_bucket(self):
-        """COL-P6: unified billing shares ONE weekly pool, never a separate bot bucket."""
-        fixture = {
-            "config": {
-                "creditUsagePercent": 55.0,
-                "productUsage": [
-                    {"product": "GrokBot", "usagePercent": 49.0},
-                    {"product": "GrokBuild", "usagePercent": 3.0},
-                ],
-                "isUnifiedBillingUser": True,
-                "currentPeriod": {"end": "2026-04-20T00:00:00Z"},
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(buckets[0]["id"], "grok-weekly-credits")
-        self.assertEqual(buckets[0]["usedPercent"], 55.0)
-        self.assertNotIn("grok-bot-weekly", [b["id"] for b in buckets])
-
-    def test_grok_parser_multi_product_breakdown(self):
-        """Every product in productUsage[] contributes to the single unified pool."""
-        fixture = {
-            "config": {
-                "creditUsagePercent": 57.0,
-                "productUsage": [
-                    {"product": "GrokBot", "usagePercent": 49.0},
-                    {"product": "GrokImagine", "usagePercent": {"val": 3.0}},
-                    {"product": "GrokBuild", "usagePercent": 3.0},
-                    {"product": "Cursor", "usagePercent": 2.0},
-                ],
-                "billingPeriodEnd": "2026-04-20T00:00:00Z",
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        grok = buckets[0]
-        self.assertEqual(grok["usedPercent"], 57.0)
-        self.assertEqual(grok["remainingPercent"], 43.0)
-        self.assertEqual(
-            grok["productBreakdown"],
-            [
-                {"product": "GrokBot", "label": "Grok Bot", "usagePercent": 49.0},
-                {"product": "GrokBuild", "label": "Grok Build", "usagePercent": 3.0},
-                {"product": "GrokImagine", "label": "Grok Imagine", "usagePercent": 3.0},
-                {"product": "Cursor", "label": "Cursor", "usagePercent": 2.0},
-            ],
-        )
-
-    def test_grok_parser_humanizes_unknown_products(self):
-        fixture = {
-            "config": {
-                "creditUsagePercent": 4.0,
-                "productUsage": [
-                    {"product": "GrokCodeBeta", "usagePercent": 4.0},
-                ],
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(
-            buckets[0]["productBreakdown"],
-            [{"product": "GrokCodeBeta", "label": "Grok Code Beta", "usagePercent": 4.0}],
-        )
-
-    def test_grok_parser_missing_credit_usage_sums_products(self):
-        """Without creditUsagePercent, the pool total is the clamped product sum."""
-        fixture = {
-            "config": {
-                "productUsage": [
-                    {"product": "GrokBuild", "usagePercent": 7.5},
-                    {"product": "Cursor", "usagePercent": 2.5},
-                ],
-                "billingPeriodEnd": "2026-04-20T00:00:00Z",
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(buckets[0]["id"], "grok-weekly-credits")
-        self.assertEqual(buckets[0]["usedPercent"], 10.0)
-        self.assertEqual(buckets[0]["remainingPercent"], 90.0)
-
-    def test_grok_parser_clamps_product_sum_to_100(self):
-        fixture = {
-            "config": {
-                "creditUsagePercent": None,
-                "productUsage": [
-                    {"product": "GrokBuild", "usagePercent": 80.0},
-                    {"product": "GrokBot", "usagePercent": 40.0},
-                ],
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(buckets[0]["usedPercent"], 100.0)
-        self.assertEqual(buckets[0]["remainingPercent"], 0.0)
-
-    def test_grok_parser_duplicate_products_aggregate(self):
-        fixture = {
-            "config": {
-                "creditUsagePercent": None,
-                "productUsage": [
-                    {"product": "grok-build", "usagePercent": 2.0},
-                    {"product": "GrokBuild", "usagePercent": 3.0},
-                    {"product": "GROK_BOT", "usagePercent": 4.0},
-                ],
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(buckets[0]["usedPercent"], 9.0)
-        self.assertEqual(
-            buckets[0]["productBreakdown"],
-            [
-                {"product": "grok-build", "label": "Grok Build", "usagePercent": 5.0},
-                {"product": "GROK_BOT", "label": "Grok Bot", "usagePercent": 4.0},
-            ],
-        )
-
-    def test_grok_parser_clamps_individual_product_usage(self):
-        fixture = {
-            "config": {
-                "creditUsagePercent": -5.0,
-                "productUsage": [
-                    {"product": "GrokBuild", "usagePercent": 150.0},
-                    {"product": "Cursor", "usagePercent": -20.0},
-                ],
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(buckets[0]["usedPercent"], 0.0)
-        self.assertEqual(
-            buckets[0]["productBreakdown"],
-            [
-                {"product": "GrokBuild", "label": "Grok Build", "usagePercent": 100.0},
-                {"product": "Cursor", "label": "Cursor", "usagePercent": 0.0},
-            ],
-        )
-
-    def test_grok_parser_legacy_bot_field_fallback(self):
-        """Legacy top-level Grok Bot usage still yields the unified bucket."""
-        fixture = {
-            "config": {
-                "productUsage": [
-                    {"product": "", "usagePercent": 25.0},
-                    {"product": "Unknown", "usagePercent": "n/a"},
-                ],
-                "grokBotUsagePercent": 25.0,
-                "billingPeriodEnd": "2026-04-20T00:00:00Z",
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        self.assertEqual(buckets[0]["id"], "grok-weekly-credits")
-        self.assertEqual(buckets[0]["usedPercent"], 25.0)
-        self.assertEqual(buckets[0]["remainingPercent"], 75.0)
-        self.assertNotIn("productBreakdown", buckets[0])
-
-    def test_grok_parser_fallback_and_bare_numbers(self):
-        """Test productUsage fallback and bare numbers."""
-        fixture = {
-            "billing": {
-                "config": {
-                    "currentPeriod": {"end": "2026-11-05T16:45:10Z"},
-                    "onDemandCap": 0,
-                    "productUsage": [{"product": "GrokBuild", "usagePercent": 7.5}],
-                }
-            }
-        }
-
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(len(buckets), 1)
-        grok = buckets[0]
-        self.assertEqual(grok["usedPercent"], 7.5)
-        self.assertEqual(grok["remainingPercent"], 92.5)
-
-    def test_grok_parser_no_numeric_usage_returns_empty(self):
-        """If HTTP 200 body has no numeric usage, return empty buckets list."""
-        fixture = {
-            "config": {
-                "currentPeriod": {"end": "2026-11-05T16:45:10Z"},
-                "creditUsagePercent": None,
-                "productUsage": [
-                    {"product": "", "usagePercent": 50.0},
-                    {"product": "Unknown", "usagePercent": "not-a-number"},
-                    {"product": "Cursor", "usagePercent": None},
-                ],
-            }
-        }
-        buckets = GrokProvider.parse(fixture)
-        self.assertEqual(buckets, [])
-
     def test_normalize_bucket_preserves_product_breakdown(self):
         normalized = normalize_bucket(
             {
@@ -477,14 +241,14 @@ class TestCollectorProviderParsers(unittest.TestCase):
             ],
         )
 
-    def test_normalize_bucket_omits_empty_product_breakdown(self):
+    def test_normalize_bucket_preserves_empty_product_breakdown(self):
         normalized = normalize_bucket(
             {
-                "id": "gemini-5h",
-                "group": "Gemini Models",
-                "label": "Gemini 5-Hour",
-                "windowType": "rolling",
-                "windowDurationHours": 5.0,
+                "id": "grok-weekly-credits",
+                "group": "Grok Unified",
+                "label": "Grok Weekly Credits",
+                "windowType": "weekly",
+                "windowDurationHours": 168.0,
                 "remainingPercent": 99.0,
                 "usedPercent": 1.0,
                 "productBreakdown": [],
@@ -492,19 +256,18 @@ class TestCollectorProviderParsers(unittest.TestCase):
             captured_at="2026-11-01T16:27:47Z",
         )
 
-        self.assertNotIn("productBreakdown", normalized)
+        self.assertEqual(normalized["productBreakdown"], [])
 
     def test_assemble_snapshot_grok_unified_branding(self):
         grok_buckets = GrokProvider.parse(
             {
-                "config": {
-                    "creditUsagePercent": 55.0,
-                    "productUsage": [
-                        {"product": "GrokBot", "usagePercent": 49.0},
-                        {"product": "GrokBuild", "usagePercent": 3.0},
-                        {"product": "Cursor", "usagePercent": 3.0},
-                    ],
-                }
+                "status": "ok",
+                "plan": "Premium",
+                "period": "weekly",
+                "usedPercent": 55.0,
+                "resetsAt": "2026-11-05T16:45:10Z",
+                "payAsYouGo": {"mode": "unlimited", "usedCents": 0},
+                "partialFailure": None,
             }
         )
 
@@ -520,35 +283,13 @@ class TestCollectorProviderParsers(unittest.TestCase):
         self.assertEqual(grok["subtitle"], "Build, Bot & Cursor Weekly")
         self.assertEqual([b["id"] for b in grok["buckets"]], ["grok-weekly-credits"])
         self.assertEqual(grok["buckets"][0]["group"], "Grok Unified")
-        self.assertEqual(len(grok["buckets"][0]["productBreakdown"]), 3)
+        self.assertEqual(grok["buckets"][0]["productBreakdown"], [])
 
         reviewer = next(r for r in snapshot["orcaRoles"] if r["role"] == "REVIEWER")
         self.assertEqual(reviewer["label"], "Grok Unified")
         self.assertEqual(reviewer["primaryBucketId"], "grok-weekly-credits")
         self.assertEqual(reviewer["remainingPercent"], 45.0)
         self.assertIs(snapshot["smartPrime"]["signInRequired"], False)
-
-    @patch("urllib.request.urlopen")
-    def test_grok_collect_parse_error_on_200_without_numeric_usage(self, mock_urlopen):
-        """GrokProvider.collect returns (None, 'parse_error') if HTTP 200 response body has no numeric usage."""
-        mock_response = MagicMock()
-        mock_response.status = 200
-        mock_response.code = 200
-        mock_response.read.return_value = json.dumps({"config": {"creditUsagePercent": None}}).encode("utf-8")
-        mock_urlopen.return_value.__enter__.return_value = mock_response
-
-        prov = GrokProvider()
-        with patch("collector.providers.load_grok_auth", return_value={"key": "test-key"}):
-            data, err = prov.collect()
-            self.assertIsNone(data)
-            self.assertEqual(err, "parse_error")
-
-    def test_grok_collect_missing_auth_returns_sign_in_required(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing = os.path.join(tmpdir, "missing-auth.json")
-            data, err = GrokProvider(auth_path=missing).collect()
-        self.assertIsNone(data)
-        self.assertEqual(err, "sign_in_required")
 
     @patch("collector.providers.AgyProvider.collect", return_value=({}, None))
     @patch("collector.providers.OpencodeGoProvider.collect", return_value=({}, None))
@@ -1028,14 +769,13 @@ FIXTURE_SYNTHETIC_OPENCODE = {
 }
 
 FIXTURE_SYNTHETIC_GROK = {
-    "config": {
-        "currentPeriod": {
-            "type": "USAGE_PERIOD_TYPE_WEEKLY",
-            "end": "2026-11-05T16:45:10Z",
-        },
-        "creditUsagePercent": 5.0,
-        "productUsage": [{"product": "GrokBuild", "usagePercent": 5.0}],
-    }
+    "status": "ok",
+    "plan": "Premium",
+    "period": "weekly",
+    "usedPercent": 5.0,
+    "resetsAt": "2026-11-05T16:45:10Z",
+    "payAsYouGo": {"mode": "unlimited", "usedCents": 0},
+    "partialFailure": None,
 }
 
 FIXTURE_SYNTHETIC_GROK_AUTH = {
@@ -1076,7 +816,6 @@ class TestHTTPServer(unittest.TestCase):
             patch.object(AgyProvider, "collect", return_value=(FIXTURE_SYNTHETIC_AGY, None)),
             patch.object(OpencodeGoProvider, "collect", return_value=(FIXTURE_SYNTHETIC_OPENCODE, None)),
             patch.object(GrokProvider, "collect", return_value=(FIXTURE_SYNTHETIC_GROK, None)),
-            patch("collector.providers.load_grok_auth", return_value=FIXTURE_SYNTHETIC_GROK_AUTH),
             patch("collector.smart_prime.load_grok_auth", return_value=FIXTURE_SYNTHETIC_GROK_AUTH),
             patch("collector.smart_prime.subprocess.run", return_value=MagicMock(returncode=0)),
             patch("collector.server.publish_to_gist", return_value={"ok": True}),

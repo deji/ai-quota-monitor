@@ -3,7 +3,6 @@ import datetime
 import json
 import math
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -17,24 +16,13 @@ from collector.pace import (
     determine_bucket_status,
     parse_iso_datetime,
 )
-from collector.smart_prime import evaluate_smart_prime, load_grok_auth
+from collector.smart_prime import evaluate_smart_prime, resolve_grok_bin
 from collector.storage import QuotaStorage
 
 DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
 DEFAULT_OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 DEFAULT_CLAUDE_T3_CACHE = os.path.expanduser("~/.t3/caches/claudeAgent.json")
 CLAUDE_CACHE_STALE_SECONDS = 30 * 60
-
-
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    try:
-        if isinstance(val, dict) and "val" in val:
-            return float(val["val"])
-        if val is not None:
-            return float(val)
-    except (ValueError, TypeError):
-        pass
-    return default
 
 
 class AgyProvider:
@@ -272,191 +260,88 @@ class OpencodeGoProvider:
 
 
 class GrokProvider:
-    """Provider for Grok Build CLI (unified weekly credit pool)."""
+    """Provider for Grok Build CLI via the official non-inference usage command."""
 
-    # Friendly labels for the products that share the single unified weekly pool.
-    _PRODUCT_LABELS = {
-        "grokbuild": "Grok Build",
-        "grok_build": "Grok Build",
-        "grok-build": "Grok Build",
-        "grokbot": "Grok Bot",
-        "grok_bot": "Grok Bot",
-        "grok-bot": "Grok Bot",
-        "grokchat": "Grok Bot",
-        "grok_chat": "Grok Bot",
-        "grok-chat": "Grok Bot",
-        "grokimagine": "Grok Imagine",
-        "grok_imagine": "Grok Imagine",
-        "grok-imagine": "Grok Imagine",
-        "cursor": "Cursor",
-    }
+    def __init__(self, grok_bin: Optional[str] = None):
+        self.grok_bin = grok_bin
 
-    @staticmethod
-    def _friendly_product_label(raw_name: str) -> str:
-        """Map a wire product key to a human label, humanizing unknown keys."""
-        cleaned = raw_name.strip()
-        key = cleaned.lower()
-        mapped = GrokProvider._PRODUCT_LABELS.get(key)
-        if mapped:
-            return mapped
-        spaced = re.sub(r"[_-]+", " ", cleaned)
-        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", spaced)
-        spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
-        words = [word for word in spaced.split() if word]
-        return " ".join(word[:1].upper() + word[1:] for word in words) or cleaned
+    def collect(self, timeout: int = 60) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Run `grok usage --json` and return its parsed JSON object or a sanitized status."""
+        bin_path = resolve_grok_bin(self.grok_bin)
+        if not bin_path or not os.path.exists(bin_path):
+            return None, "grok_binary_not_found"
 
-    def __init__(self, auth_path: Optional[str] = None):
-        self.auth_path = auth_path
+        try:
+            proc = subprocess.run(
+                [bin_path, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return None, "usage_command_timeout"
+        except Exception as e:
+            return None, f"usage_command_error_{type(e).__name__}"
 
-    def collect(self, timeout: int = 20) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """Fetch billing config from Grok API."""
-        auth = load_grok_auth(self.auth_path)
-        if not auth or "key" not in auth:
-            return None, "sign_in_required"
+        if proc.returncode != 0:
+            # Pattern-match only; never log, return, or embed stdout/stderr contents.
+            if "not signed in" in (proc.stderr or "").lower():
+                return None, "sign_in_required"
+            return None, f"usage_command_failed_exit_{proc.returncode}"
 
-        headers = {
-            "Authorization": f"Bearer {auth['key']}",
-            "X-XAI-Token-Auth": "xai-grok-cli",
-            "x-userid": str(auth.get("user_id", "")),
-            "User-Agent": "opencode/2.2.2",
-            "Accept": "application/json",
-        }
+        stdout = proc.stdout or ""
+        if "managed by your team" in stdout.lower():
+            return None, "team_managed"
 
-        urls = [
-            "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
-            "https://cli-chat-proxy.grok.com/v1/billing",
-        ]
-
-        had_200_no_usage = False
-        for url in urls:
-            req = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    status = getattr(resp, "status", getattr(resp, "code", 200))
-                    if status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        buckets = GrokProvider.parse(data)
-                        if not buckets:
-                            had_200_no_usage = True
-                            continue
-                        return data, None
-            except Exception:
-                continue
-
-        if had_200_no_usage:
+        try:
+            data = json.loads(stdout)
+        except (json.JSONDecodeError, ValueError, TypeError):
             return None, "parse_error"
-        return None, "Failed all Grok billing endpoints"
+        if not isinstance(data, dict):
+            return None, "parse_error"
+        return data, None
 
     @staticmethod
     def parse(raw_data: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Defensively parse Grok billing configuration into ONE unified weekly bucket.
+        """Defensively parse `grok usage --json` into ONE unified weekly bucket.
 
-        Grok bills a single weekly credit pool that covers Grok Build, Grok Bot,
-        Grok Imagine, Cursor, and any other product returned in
-        ``config.productUsage[]``. ``creditUsagePercent`` is the authoritative pool
-        total; when it is absent the numeric product usages are summed. Every
-        product entry is preserved as a sorted ``productBreakdown`` list.
-
-        Fails closed with an empty list when neither ``creditUsagePercent`` nor any
-        numeric ``productUsage[].usagePercent`` nor a legacy bot usage field is
-        numeric.
+        Requires ``status == "ok"`` and a numeric (not boolean) ``usedPercent``;
+        otherwise fails closed with an empty list so the provider reports
+        ``parse_error``. The official command reports only the total pool usage,
+        so ``productBreakdown`` is always empty.
         """
         if not raw_data or not isinstance(raw_data, dict):
             return []
-
-        config = raw_data.get("billing", raw_data)
-        if isinstance(config, dict) and "config" in config and isinstance(config["config"], dict):
-            config = config["config"]
-
-        if not isinstance(config, dict):
+        if raw_data.get("status") != "ok":
             return []
 
-        def _numeric_pct(raw: Any) -> Optional[float]:
-            try:
-                if isinstance(raw, dict) and "val" in raw:
-                    return float(raw["val"])
-                if raw is not None:
-                    return float(raw)
-            except (ValueError, TypeError):
-                pass
-            return None
-
-        credit_pct = _numeric_pct(config.get("creditUsagePercent"))
-
-        # Aggregate every named product by its friendly label. Duplicate product
-        # keys on the wire are summed (then clamped) so one pool is never counted
-        # less than reality.
-        product_totals: Dict[str, float] = {}
-        product_labels: Dict[str, str] = {}
-        product_raw_names: Dict[str, str] = {}
-        raw_products = config.get("productUsage")
-        if isinstance(raw_products, list):
-            for prod in raw_products:
-                if not isinstance(prod, dict):
-                    continue
-                raw_name = prod.get("product")
-                if not isinstance(raw_name, str) or not raw_name.strip():
-                    continue
-                value = _numeric_pct(prod.get("usagePercent"))
-                if value is None:
-                    continue
-                value = max(0.0, min(100.0, value))
-                label = GrokProvider._friendly_product_label(raw_name)
-                key = label.lower()
-                product_totals[key] = min(100.0, product_totals.get(key, 0.0) + value)
-                product_labels[key] = label
-                product_raw_names.setdefault(key, raw_name.strip())
-
-        product_breakdown = [
-            {
-                "product": product_raw_names[key],
-                "label": product_labels[key],
-                "usagePercent": round(product_totals[key], 1),
-            }
-            for key in product_totals
-        ]
-        product_breakdown.sort(key=lambda item: (-item["usagePercent"], item["label"]))
-
-        # Total pool usage: authoritative creditUsagePercent, else the clamped sum
-        # of the numeric product usages, else a legacy Grok Bot field.
-        used_pct: Optional[float] = None
-        if credit_pct is not None:
-            used_pct = max(0.0, min(100.0, round(credit_pct, 1)))
-        elif product_totals:
-            product_sum = sum(product_totals.values())
-            used_pct = max(0.0, min(100.0, round(product_sum, 1)))
-        else:
-            for bot_key in ("grokBotUsagePercent", "botUsagePercent"):
-                bot_val = _numeric_pct(config.get(bot_key))
-                if bot_val is not None:
-                    used_pct = max(0.0, min(100.0, round(bot_val, 1)))
-                    break
-
-        if used_pct is None:
+        raw_used = raw_data.get("usedPercent")
+        if isinstance(raw_used, bool) or not isinstance(raw_used, (int, float)):
+            return []
+        used_val = float(raw_used)
+        if not math.isfinite(used_val):
             return []
 
-        # Resets at end of period
-        current_period = config.get("currentPeriod")
-        resets_at = None
-        if isinstance(current_period, dict):
-            resets_at = current_period.get("end")
-        if not resets_at:
-            resets_at = config.get("billingPeriodEnd")
+        used_pct = max(0.0, min(100.0, round(used_val, 1)))
+        resets_raw = raw_data.get("resetsAt")
+        resets_at = resets_raw if isinstance(resets_raw, str) else None
 
-        bucket: Dict[str, Any] = {
+        # The official command reports a single weekly pool; any other period
+        # keeps the same 168h default until the CLI exposes another window.
+        window_hours = 168.0
+
+        return [{
             "id": "grok-weekly-credits",
             "group": "Grok Unified",
             "label": "Grok Weekly Credits",
             "windowType": "weekly",
-            "windowDurationHours": 168.0,
+            "windowDurationHours": window_hours,
             "remainingPercent": round(100.0 - used_pct, 1),
             "usedPercent": used_pct,
             "resetsAt": resets_at,
-        }
-        if product_breakdown:
-            bucket["productBreakdown"] = product_breakdown
-
-        return [bucket]
+            "productBreakdown": [],
+        }]
 
 
 class ClaudeProvider:
@@ -690,7 +575,7 @@ def normalize_bucket(
     }
 
     product_breakdown = bucket_raw.get("productBreakdown")
-    if isinstance(product_breakdown, list) and product_breakdown:
+    if isinstance(product_breakdown, list):
         normalized["productBreakdown"] = product_breakdown
 
     return normalized
@@ -874,7 +759,7 @@ def collect_all_quotas(
     # 2. Collect from providers
     agy_prov = AgyProvider()
     oc_prov = OpencodeGoProvider()
-    grok_prov = GrokProvider(auth_path=grok_auth_path)
+    grok_prov = GrokProvider()
     claude_prov = ClaudeProvider(cache_path=claude_cache_path)
 
     agy_raw, agy_err = agy_prov.collect()

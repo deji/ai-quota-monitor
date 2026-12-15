@@ -13,14 +13,13 @@ Running `quota.py` and `python3 -m collector collect --json` on the live host co
    - The HTTP response JSON from `GET https://opencode.ai/zen/go/v1/usage` is `{ "usage": { "rolling": {...}, "weekly": {...}, "monthly": {...} } }`.
    - When wrapped in `{"http": 200, "usage": body}`, the path is `opencode_go.usage.usage.{rolling,weekly,monthly}`. Parsers must accept both `usage.{rolling,weekly,monthly}` and `usage.usage.{rolling,weekly,monthly}`.
    - **Fail-closed rule**: If a window object is missing a numeric `percent` field (or has non-`"ok"` status without valid `percent`), omit that bucket rather than defaulting to `0% used`.
-2. **`grok` wraps monetary/credit caps in `{"val": <number>}` objects**:
-   - `billing.config.onDemandCap` is `{"val": 0}`, `onDemandUsed` is `{"val": 0}`, and `prepaidBalance` is `{"val": 0}` (or bare numbers).
-   - `billing.config.currentPeriod.type` is `"USAGE_PERIOD_TYPE_WEEKLY"`.
-   - `billing.config.productUsage` is an array of every product contributing to the single weekly credit pool: `[{"product": "GrokBot", "usagePercent": 49.0}, {"product": "GrokImagine", "usagePercent": 3.0}, {"product": "GrokBuild", "usagePercent": 3.0}, {"product": "Cursor", "usagePercent": 2.0}]` (any future xAI product may appear; `product` is a non-empty string and `usagePercent` may be wrapped in `{"val": <number>}`).
-   - **Fail-closed rule**: If an HTTP 200 response contains no numeric `creditUsagePercent`, no numeric `productUsage[].usagePercent`, and no legacy numeric Grok Bot usage field, mark the provider `status = "parse_error"` with an empty bucket list (never report a phantom `100% remaining`). Grok bills **one** unified weekly credit bucket `grok-weekly-credits` (`Grok Weekly Credits`, group `Grok Unified`) covering Grok Build, Grok Bot, Grok Imagine, Cursor, and any other product in `productUsage[]`; never emit a separate `grok-bot-weekly` bucket. Use `creditUsagePercent` as the pool total when numeric (clamped `[0,100]`), otherwise the clamped sum of the numeric product usages, otherwise the legacy `grokBotUsagePercent`/`botUsagePercent`. Preserve every contribution as a `productBreakdown` list sorted by `usagePercent` descending then `label` ascending.
+2. **`grok` uses the official `grok usage --json` command, not the retired billing endpoint**:
+   - The undocumented `https://cli-chat-proxy.grok.com/v1/billing` endpoint no longer accepts Grok CLI 2.0's Cursor-session credential (Issue #42). Both collection and the Smart Prime pulse run the official, non-inference `grok usage --json` command.
+   - Captured shape (exit 0): `{"status":"ok","plan":"Premium","period":"weekly","usedPercent":27.583965330444205,"resetsAt":"2026-12-20T20:40:39Z","payAsYouGo":{"mode":"unlimited","usedCents":0},"partialFailure":null}`. It reports only the total weekly pool, so `productBreakdown` is always `[]`.
+   - **Fail-closed rule**: Require `status == "ok"` and a numeric (int/float, never bool) `usedPercent`; otherwise return an empty bucket list so `collect_all_quotas` marks the provider `status = "parse_error"` (never report a phantom `100% remaining`). Grok emits **one** unified weekly credit bucket `grok-weekly-credits` (`Grok Weekly Credits`, group `Grok Unified`) with `usedPercent` clamped `[0,100]`, `remainingPercent = 100 - usedPercent`, `windowDurationHours = 168.0`, `resetsAt` from the string field (nullable), and `productBreakdown = []`; never emit a separate `grok-bot-weekly` bucket.
 3. **Polarity normalization & clamping**:
    - `agy` reports **`remaining_fraction` LEFT** (`0.0` to `1.0`, clamped to `[0.0, 1.0]`; buckets missing `remaining_fraction` are skipped).
-   - `opencode go` (`percent`) and `grok` (`creditUsagePercent` / `usagePercent`) report **percentage USED** (`0.0` to `100.0`, clamped to `[0.0, 100.0]`).
+   - `opencode go` (`percent`) and `grok` (`usedPercent`) report **percentage USED** (`0.0` to `100.0`, clamped to `[0.0, 100.0]`).
    - Every normalized bucket carries **both** `remainingPercent` (`0..100`) and `usedPercent` (`0..100`), and `resetsAt` is nullable (`String?`).
 4. **Orca Role Readiness Aggregation**:
    - `PLANNER`: tracks `gemini-argon-wtu-weekly`.
@@ -80,26 +79,36 @@ Running `quota.py` and `python3 -m collector collect --json` on the live host co
 
 ---
 
-### 2.3 `grok` (Grok Unified — Weekly Credit Pool) — Undocumented HTTP + Smart Prime
+### 2.3 `grok` (Grok Unified — Weekly Credit Pool) — Official CLI + Smart Prime
 
-- **Request**: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` (fallback to `GET https://cli-chat-proxy.grok.com/v1/billing` on HTTP error, `URLError`, timeout, or empty/unparseable JSON body)
-- **Required Headers**:
-  - `Authorization: Bearer <key>`
-  - `X-XAI-Token-Auth: xai-grok-cli`
-  - `x-userid: <user_id>`
-  - `User-Agent: opencode/2.2.2`
-  - `Accept: application/json`
-- **Credential Source**: `~/.grok/auth.json`, entry matching key prefix `https://auth.x.ai` (`key`, `user_id`, `expires_at`).
-- **Unified Weekly Credit Pool (`COL-P6`, Issue #17)**:
-  - Verified body: `{"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "..."}, "creditUsagePercent": 55.0, "productUsage": [{"product": "GrokBot", "usagePercent": 49.0}, {"product": "GrokImagine", "usagePercent": 3.0}, {"product": "GrokBuild", "usagePercent": 3.0}], "isUnifiedBillingUser": true}}`.
-  - `creditUsagePercent` is the total of the one shared pool; the per-product values sum into it (`49 + 3 + 3 = 55`). Cursor and any future xAI product appear in the same `productUsage[]` list and must not create a second bucket.
-  - The parser emits exactly one bucket: `id = "grok-weekly-credits"`, `group = "Grok Unified"`, `label = "Grok Weekly Credits"`, `windowType = "weekly"`, `windowDurationHours = 168.0`, with `productBreakdown = [{"product": <raw wire key>, "label": <friendly label>, "usagePercent": <clamped>}]` sorted by `usagePercent` descending then `label` ascending. Friendly labels: `GrokBuild` → `Grok Build`, `GrokBot`/`GrokChat` → `Grok Bot`, `GrokImagine` → `Grok Imagine`, `Cursor` → `Cursor`, unknown keys humanized (`GrokCodeBeta` → `Grok Code Beta`).
-  - Total fallback order: numeric `creditUsagePercent` → clamped sum of numeric `productUsage[].usagePercent` → legacy `grokBotUsagePercent`/`botUsagePercent`. No numeric value at all means `status = "parse_error"` and `buckets = []`.
+- **Request**: subprocess `grok usage --json` (`stdin=subprocess.DEVNULL`, captured output, 60s timeout). The undocumented billing HTTP endpoint is no longer used (Issue #42). The binary resolves as an injectable `grok_bin`, else `shutil.which("grok")`, else `/opt/homebrew/bin/grok` when present (shared `resolve_grok_bin` helper with Smart Prime).
+- **Captured stdout (exit 0, synthetic example)**:
+  ```json
+  {"status":"ok","plan":"Premium","period":"weekly","usedPercent":27.583965330444205,"resetsAt":"2026-12-20T20:40:39Z","payAsYouGo":{"mode":"unlimited","usedCents":0},"partialFailure":null}
+  ```
+- **Failure-mode → provider status**:
+
+  | Condition | Output / exit | Provider status |
+  | :--- | :--- | :--- |
+  | Binary missing | — | `grok_binary_not_found` |
+  | Not signed in | stderr starts `Error: Not signed in.`, exit 1, empty stdout | `sign_in_required` |
+  | Team-metered deployment | stdout `Usage limits are managed by your team.`, exit 0 | `team_managed` |
+  | Command timeout | exceeds 60s | `usage_command_timeout` |
+  | Other non-zero exit | exit `n` | `usage_command_failed_exit_<n>` |
+  | Unparseable / non-object stdout | exit 0, invalid JSON | `parse_error` |
+  | `status != "ok"` or non-numeric/bool/missing `usedPercent` | exit 0 JSON object | `parse_error` (empty bucket list) |
+
+- **Sanitization**: Stdout/stderr are only pattern-matched, never logged, returned, or embedded in error strings or the snapshot.
+- **Credential Source**: The collector no longer reads the Grok auth key or `user_id` and sends no HTTP request for usage; the `grok` CLI owns its credentials. Smart Prime still reads only `expires_at` from `~/.grok/auth.json` (entry matching key prefix `https://auth.x.ai`) for the OAuth lease TTL.
+- **Unified Weekly Credit Pool (`COL-P6`, Issue #17; `COL-USAGE1`, Issue #42)**:
+  - The parser requires `status == "ok"` and a numeric (not bool) `usedPercent`, and emits exactly one bucket: `id = "grok-weekly-credits"`, `group = "Grok Unified"`, `label = "Grok Weekly Credits"`, `windowType = "weekly"`, `windowDurationHours = 168.0`, clamped `usedPercent` (`[0,100]`), complementary `remainingPercent`, nullable `resetsAt` from the string field, and `productBreakdown = []`. `normalize_bucket` preserves the list (including empty).
+  - The official command reports only the total pool, so `productBreakdown` is always empty; Cursor and any other product share the same single weekly pool and never create a second bucket. Any missing/non-numeric/boolean `usedPercent` or non-`ok` status yields no buckets, which `collect_all_quotas` records as `status = "parse_error"`.
+  - Android keeps `ProductUsageBreakdown` (`@Serializable`, default `emptyList()`) so legacy cached snapshots still decode and all product-breakdown UI hides gracefully when the list is empty.
 
 - **Unified Smart Prime State Machine**:
   - Let `remaining_seconds = expires_at - now`.
   - **Expired or Near Expiry (`remaining_seconds < 900`)**:
-    - **Background Poll**: Primes (`grok -p "reply with ok"`) if and only if current local time is within `[activeHoursStart, activeHoursEnd]` (`08:00–22:00` default), setting `primed = true`, `reason = "primed_successfully"`. Outside active hours, `primed = false` with `reason = "near_expiry_outside_active_hours"` (if `0 < remaining_seconds < 900`) or `reason = "token_expired_outside_active_hours"` (if `remaining_seconds <= 0`).
+    - **Background Poll**: Primes (`grok usage --json`, non-inference) if and only if current local time is within `[activeHoursStart, activeHoursEnd]` (`08:00–22:00` default), setting `primed = true`, `reason = "primed_successfully"`. Outside active hours, `primed = false` with `reason = "near_expiry_outside_active_hours"` (if `0 < remaining_seconds < 900`) or `reason = "token_expired_outside_active_hours"` (if `remaining_seconds <= 0`).
     - **Manual Pull-to-Refresh (`POST /v1/quota/refresh`, `manual_refresh=True`)**: Primes immediately regardless of active hours (`primed = true`, `reason = "primed_successfully"`).
   - **Healthy (`remaining_seconds >= 900`)**:
     - **Background Poll or Pull-to-Refresh**: Does not prime (`primed = false`, `reason = "token_healthy"`).
@@ -109,7 +118,7 @@ Running `quota.py` and `python3 -m collector collect --json` on the live host co
   - **Signed-Out State (`SYS-AUTH1`, Issue #41)**:
     - `smartPrime` always carries `signInRequired` (boolean, default `false`).
     - When no Grok auth is loaded (missing/unreadable `~/.grok/auth.json` or no usable entry), Smart Prime returns `primed = false`, `reason = "signed_out"`, `signInRequired = true` and does **not** spawn a subprocess. The `grok` provider reports `status = "sign_in_required"`.
-    - When a priming subprocess (`grok -p "reply with ok"`) exits non-zero and its stderr contains `Not signed in` (case-insensitive), Smart Prime also returns `reason = "signed_out"`, `signInRequired = true`. Stderr/stdout are only pattern-matched and are never logged, returned, or embedded in the snapshot. Other non-zero exits keep `reason = "prime_subprocess_failed_exit_<n>"` with `signInRequired = false`.
+    - When a priming subprocess (`grok usage --json`) exits non-zero and its stderr contains `Not signed in` (case-insensitive), Smart Prime also returns `reason = "signed_out"`, `signInRequired = true`. Stderr/stdout are only pattern-matched and are never logged, returned, or embedded in the snapshot. Other non-zero exits keep `reason = "prime_subprocess_failed_exit_<n>"` with `signInRequired = false`.
     - Recovery is owner-only: the owner runs `grok login` (or `grok login --device-code` for headless/SSH) on the collector Mac. The collector never automates interactive sign-in.
     - **Grok Build CLI 2.0.x note**: the Cursor-unified 2.0.x build resolves auth under a `cursor::session` scope; the legacy 1.x token (`https://auth.x.ai` entry) stopped refreshing after the 2.0.15 upgrade (2026-12-12). A previously primed session can therefore silently become signed out after a CLI upgrade.
     - On Android, `signInRequired = true` maps the Grok lease chip to `SIGN IN` (taking precedence over `PRIMED`, `EXPIRED`, and `<n>m TTL`), and a failed prime pulse surfaces `Grok CLI signed out — run grok login on the collector Mac`.
@@ -246,11 +255,7 @@ All collector endpoints (`GET /v1/quota`, `POST /v1/quota/refresh`, `POST /v1/gr
           "burnRatePerHour": 0.12,
           "projectedRemainingAtReset": 10.0,
           "status": "warning",
-          "productBreakdown": [
-            { "product": "GrokBot", "label": "Grok Bot", "usagePercent": 49.0 },
-            { "product": "GrokBuild", "label": "Grok Build", "usagePercent": 4.0 },
-            { "product": "Cursor", "label": "Cursor", "usagePercent": 2.0 }
-          ]
+          "productBreakdown": []
         }
       ]
     },
