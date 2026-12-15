@@ -25,17 +25,6 @@ DEFAULT_CLAUDE_T3_CACHE = os.path.expanduser("~/.t3/caches/claudeAgent.json")
 CLAUDE_CACHE_STALE_SECONDS = 30 * 60
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    try:
-        if isinstance(val, dict) and "val" in val:
-            return float(val["val"])
-        if val is not None:
-            return float(val)
-    except (ValueError, TypeError):
-        pass
-    return default
-
-
 class AgyProvider:
     """Official CLI provider for Antigravity (Gemini & 3P Models)."""
 

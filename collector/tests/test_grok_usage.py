@@ -61,7 +61,7 @@ class TestGrokUsageParser(unittest.TestCase):
 
     def test_parse_rejects_missing_non_numeric_and_bool_used_percent(self):
         self.assertEqual(len(GrokProvider.parse(CAPTURED_USAGE_FIXTURE)), 1)
-        for bad in (None, "12.5", True, False, [], {}):
+        for bad in (None, "12.5", True, False, [], {}, float("nan"), float("inf"), float("-inf")):
             with self.subTest(usedPercent=bad):
                 fixture = dict(CAPTURED_USAGE_FIXTURE, usedPercent=bad)
                 self.assertEqual(GrokProvider.parse(fixture), [])
