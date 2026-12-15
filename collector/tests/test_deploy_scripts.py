@@ -36,6 +36,14 @@ case "$1" in
   devices)
     echo "List of devices attached"
     for dev in ${STUB_DEVICES-emulator-5554}; do printf '%s\\tdevice\\n' "$dev"; done ;;
+  connect)
+    if [[ -n "${AQM_ADB_LOG:-}" && ( "${STUB_NO_ROUTE_ALWAYS:-0}" == "1" || ( "${STUB_NO_ROUTE_UNTIL_RESTART:-0}" == "1" && ! -e "$STUB_LOG.restarted" ) ) ]]; then
+      echo "adb: failed to connect: $2: No route to host" >> "$AQM_ADB_LOG"
+    fi ;;
+  kill-server)
+    touch "$STUB_LOG.restarted" ;;
+  start-server) echo "adb server started" ;;
+  pair) echo "Successfully paired to $2" ;;
   install) echo Success ;;
   exec-out) printf 'PNGDATA' ;;
   shell)
@@ -197,9 +205,12 @@ class DeployTargetingTest(_DeployFixture):
         # diagnostic still has to fire when only the emulator answers.
         tmpdir = os.path.join(self.tmp.name, "t")
         os.makedirs(tmpdir)
-        with open(os.path.join(tmpdir, f"adb.{os.getuid()}.log"), "w", encoding="utf-8") as fh:
+        adb_log = os.path.join(tmpdir, f"adb.{os.getuid()}.log")
+        with open(adb_log, "w", encoding="utf-8") as fh:
             fh.write("SSLV3_ALERT_CERTIFICATE_UNKNOWN\n")
-        result = self._deploy("--phone", STUB_DEVICES="emulator-5554", TMPDIR=tmpdir + "/")
+        result = self._deploy(
+            "--phone", STUB_DEVICES="emulator-5554", TMPDIR=tmpdir + "/", AQM_ADB_LOG=adb_log,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("pairing expired", result.stdout)
         self.assertEqual(self._installed_on(), [])
@@ -231,6 +242,94 @@ class DeployTargetingTest(_DeployFixture):
         result = self._deploy("--emulator", "--screenshot", out, STUB_DEVICES=self.PHONE)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("screencap", self._adb_calls())
+
+
+class WirelessPairingTest(_DeployFixture):
+    """Issue #46: a stale adb server without macOS Local Network access logs
+    `No route to host` and makes `adb pair` burn single-use pairing codes with a
+    protocol fault. The script restarts it once when a plain socket still answers.
+    """
+
+    PAIR_ADDR = "192.0.2.10:37001"
+    CODE = "123456"
+
+    def setUp(self):
+        super().setUp()
+        root = self.tmp.name
+        self.server_log = os.path.join(root, "adb-server.log")
+        self.probe_reachable = os.path.join(root, "tcp-probe-reachable")
+        self.probe_unreachable = os.path.join(root, "tcp-probe-unreachable")
+        _write_exec(self.probe_reachable, "#!/usr/bin/env bash\nexit 0\n")
+        _write_exec(self.probe_unreachable, "#!/usr/bin/env bash\nexit 1\n")
+
+    def _wireless(self, **overrides):
+        env = {
+            **self.env,
+            "AQM_ADB_LOG": self.server_log,
+            "AQM_TCP_PROBE": self.probe_reachable,
+            **overrides,
+        }
+        stdin = f"{self.PAIR_ADDR}\n{self.CODE}\n\n"
+        return subprocess.run(
+            ["bash", DEPLOY, "--wireless", "--device", "emulator-5554"],
+            env=env, input=stdin, capture_output=True, text=True, timeout=60,
+        )
+
+    def _calls(self):
+        return [line.strip() for line in self._adb_calls().splitlines()]
+
+    def test_no_route_with_reachable_probe_restarts_adb_once_and_pairs_afterward(self):
+        result = self._wireless(STUB_NO_ROUTE_UNTIL_RESTART="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self._calls()
+        self.assertEqual(calls.count("kill-server"), 1, calls)
+        self.assertEqual(calls.count("start-server"), 1, calls)
+        pair_calls = [c for c in calls if c.startswith(f"pair {self.PAIR_ADDR} {self.CODE}")]
+        self.assertEqual(len(pair_calls), 1, calls)
+        self.assertLess(calls.index("start-server"), calls.index(pair_calls[0]), calls)
+        self.assertIn("Restarting adb server once", result.stdout)
+
+    def test_present_route_does_not_restart_adb_and_pairs(self):
+        result = self._wireless()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self._calls()
+        self.assertNotIn("kill-server", calls)
+        self.assertIn(f"pair {self.PAIR_ADDR} {self.CODE}", calls)
+
+    def test_persistent_no_route_fails_before_prompting_for_code_or_pairing(self):
+        result = self._wireless(STUB_NO_ROUTE_ALWAYS="1")
+        self.assertNotEqual(result.returncode, 0)
+        calls = self._calls()
+        self.assertEqual(calls.count("kill-server"), 1, calls)
+        self.assertFalse(any(c.startswith("pair ") for c in calls), calls)
+        self.assertIn("Local Network", result.stderr)
+        self.assertNotIn("6-digit", result.stdout)
+
+    def test_stale_no_route_line_from_before_the_probe_is_ignored(self):
+        # Only lines the probe itself appends count: an old block already fixed must not
+        # trigger a restart.
+        with open(self.server_log, "w", encoding="utf-8") as fh:
+            fh.write("connect failed: No route to host\n")
+        result = self._wireless()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self._calls()
+        self.assertNotIn("kill-server", calls)
+        self.assertIn(f"pair {self.PAIR_ADDR} {self.CODE}", calls)
+
+    def test_no_route_with_unreachable_probe_does_not_restart(self):
+        result = self._wireless(
+            STUB_NO_ROUTE_UNTIL_RESTART="1", AQM_TCP_PROBE=self.probe_unreachable,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self._calls()
+        self.assertNotIn("kill-server", calls)
+        self.assertIn(f"pair {self.PAIR_ADDR} {self.CODE}", calls)
+
+    def test_pairing_prompt_mentions_pairing_dialog(self):
+        with open(DEPLOY, encoding="utf-8") as fh:
+            script = fh.read()
+        self.assertIn("pairing dialog", script)
+        self.assertNotIn("Enter Pairing IP:Port", script)
 
 
 class _HealthHandler(http.server.BaseHTTPRequestHandler):
