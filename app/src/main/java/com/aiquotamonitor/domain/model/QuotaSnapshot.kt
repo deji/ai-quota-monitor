@@ -403,17 +403,8 @@ data class QuotaSnapshot(
                 providerId = provider.id,
                 title = providerGroupTitle(provider),
                 items = items,
-                oauthLeaseLabel = if (provider.id.lowercase() == "grok") grokOAuthLeaseLabel() else null
+                oauthLeaseLabel = if (provider.id.lowercase() == "grok") smartPrime.grokLeaseLabel() else null
             )
-        }
-    }
-
-    private fun grokOAuthLeaseLabel(): String? {
-        val remSec = smartPrime.grokTokenRemainingSeconds ?: return null
-        return when {
-            remSec <= 0L && smartPrime.primed -> "PRIMED"
-            remSec <= 0L -> "EXPIRED"
-            else -> "${(remSec / 60L).coerceAtLeast(1L)}m TTL"
         }
     }
 

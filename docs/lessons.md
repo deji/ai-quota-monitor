@@ -92,6 +92,15 @@ This document captures the hard-won architectural, security, wire-protocol, UI/U
 
 ---
 
+### 3.1 Credential Lapses Must Be Distinct and Actionable (`SYS-AUTH1` / Issue #41)
+- **What happened**: The collector Mac's Grok CLI session was signed out (`~/.grok/auth.json` absent; headless `grok -p ...` exits 1 with `Error: Not signed in.`), but the collector still reported a generic no-auth reason and missing-credentials error, while Android only showed an `EXPIRED` lease chip. The state required a specific owner action (`grok login`) yet looked like a routine expiry. In addition, the Grok Build CLI 2.0.x Cursor-unified build resolves auth under a `cursor::session` scope, and the 1.x token stopped refreshing after the 2.0.15 upgrade (2026-12-12), so a CLI upgrade can silently invalidate a previously primed session.
+- **Rule Going Forward**:
+  - A credential lapse that needs an owner action must surface as a distinct, actionable state, not a generic `EXPIRED`. Report `reason = "signed_out"` plus `signInRequired = true` (always present, default `false`), provider status `sign_in_required`, and an Android `SIGN IN` chip that takes precedence over `PRIMED`/`EXPIRED`/TTL, with a prime-pulse error that names the exact recovery command (`grok login` on the collector Mac).
+  - Missing auth must fail closed (no subprocess spawn); a priming subprocess's `Not signed in` stderr is pattern-matched only and never logged or embedded. Recovery is owner-only: never automate or script interactive `grok login` / `grok login --device-code`.
+  - Treat upstream CLI upgrades as potential credential-schema migrations: re-verify sign-in state after an upgrade instead of assuming the old token scope still refreshes.
+
+---
+
 ## 4. Android Security, Compose & Glance Widget Lessons
 
 1. **Fail-Closed Android Keystore (`APP-H1`, `SYS-H6`)**:

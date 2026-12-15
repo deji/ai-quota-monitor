@@ -110,9 +110,11 @@ def evaluate_smart_prime(
         should_prime = False
 
     primed = False
+    sign_in_required = False
     reason = "ok"
     if not auth:
-        reason = "no_auth_found"
+        reason = "signed_out"
+        sign_in_required = True
     elif should_prime:
         # Find grok binary
         bin_path = grok_bin or shutil.which("grok") or (
@@ -138,6 +140,10 @@ def evaluate_smart_prime(
                             new_dt = parse_iso_datetime(expires_at_str)
                             if new_dt:
                                 remaining_seconds = (new_dt - now_utc).total_seconds()
+                elif "not signed in" in (proc.stderr or "").lower():
+                    # Pattern-match only; never log, return, or embed stderr contents.
+                    reason = "signed_out"
+                    sign_in_required = True
                 else:
                     reason = f"prime_subprocess_failed_exit_{proc.returncode}"
             except subprocess.TimeoutExpired:
@@ -165,4 +171,5 @@ def evaluate_smart_prime(
         "lastPrimedAt": last_primed_at,
         "primed": primed,
         "reason": reason,
+        "signInRequired": sign_in_required,
     }

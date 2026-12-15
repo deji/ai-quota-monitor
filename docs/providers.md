@@ -106,6 +106,13 @@ Running `quota.py` and `python3 -m collector collect --json` on the live host co
     - **Explicit Prime Pulse (`POST /v1/grok/prime`, `force=True`)**: Primes immediately (`primed = true`, `reason = "primed_successfully"`), reloads `~/.grok/auth.json`, re-collects all providers, and returns the full canonical `QuotaSnapshot`.
   - **Active-Hours Configuration Sync (`POST /v1/config/active-hours`)**:
     - Accepts `{"activeHoursStart": "HH:MM", "activeHoursEnd": "HH:MM"}`, validates both timestamps, atomically updates `config.json` (`0600`), and returns the updated `QuotaSnapshot`.
+  - **Signed-Out State (`SYS-AUTH1`, Issue #41)**:
+    - `smartPrime` always carries `signInRequired` (boolean, default `false`).
+    - When no Grok auth is loaded (missing/unreadable `~/.grok/auth.json` or no usable entry), Smart Prime returns `primed = false`, `reason = "signed_out"`, `signInRequired = true` and does **not** spawn a subprocess. The `grok` provider reports `status = "sign_in_required"`.
+    - When a priming subprocess (`grok -p "reply with ok"`) exits non-zero and its stderr contains `Not signed in` (case-insensitive), Smart Prime also returns `reason = "signed_out"`, `signInRequired = true`. Stderr/stdout are only pattern-matched and are never logged, returned, or embedded in the snapshot. Other non-zero exits keep `reason = "prime_subprocess_failed_exit_<n>"` with `signInRequired = false`.
+    - Recovery is owner-only: the owner runs `grok login` (or `grok login --device-code` for headless/SSH) on the collector Mac. The collector never automates interactive sign-in.
+    - **Grok Build CLI 2.0.x note**: the Cursor-unified 2.0.x build resolves auth under a `cursor::session` scope; the legacy 1.x token (`https://auth.x.ai` entry) stopped refreshing after the 2.0.15 upgrade (2026-12-12). A previously primed session can therefore silently become signed out after a CLI upgrade.
+    - On Android, `signInRequired = true` maps the Grok lease chip to `SIGN IN` (taking precedence over `PRIMED`, `EXPIRED`, and `<n>m TTL`), and a failed prime pulse surfaces `Grok CLI signed out — run grok login on the collector Mac`.
 
 ---
 
@@ -169,7 +176,8 @@ All collector endpoints (`GET /v1/quota`, `POST /v1/quota/refresh`, `POST /v1/gr
     "grokTokenRemainingSeconds": 21054,
     "lastPrimedAt": null,
     "primed": false,
-    "reason": "token_healthy"
+    "reason": "token_healthy",
+    "signInRequired": false
   },
   "orcaRoles": [
     {

@@ -312,7 +312,7 @@ class GrokProvider:
         """Fetch billing config from Grok API."""
         auth = load_grok_auth(self.auth_path)
         if not auth or "key" not in auth:
-            return None, "Grok auth credentials not found"
+            return None, "sign_in_required"
 
         headers = {
             "Authorization": f"Bearer {auth['key']}",
@@ -835,6 +835,7 @@ def assemble_snapshot(
         "grokTokenExpiresAt": None,
         "grokTokenRemainingSeconds": 0,
         "lastPrimedAt": None,
+        "signInRequired": False,
     }
 
     return {

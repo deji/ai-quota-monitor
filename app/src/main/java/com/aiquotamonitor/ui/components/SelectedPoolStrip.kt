@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import com.aiquotamonitor.domain.model.QuotaBucket
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
+import com.aiquotamonitor.domain.model.grokLeaseLabel
 import com.aiquotamonitor.ui.theme.QuotaAmber
 import com.aiquotamonitor.ui.theme.QuotaCyan
 import com.aiquotamonitor.ui.theme.QuotaEmerald
@@ -456,14 +457,8 @@ private fun polarityLabel(polarity: QuotaPolarity): String = when (polarity) {
     QuotaPolarity.USED -> "used"
 }
 
-private fun grokLeaseLabel(snapshot: QuotaSnapshot): String {
-    val remaining = snapshot.smartPrime.grokTokenRemainingSeconds ?: 0L
-    return when {
-        remaining <= 0L && snapshot.smartPrime.primed -> "PRIMED"
-        remaining <= 0L -> "EXPIRED"
-        else -> "${(remaining / 60L).coerceAtLeast(1L)}m TTL"
-    }
-}
+private fun grokLeaseLabel(snapshot: QuotaSnapshot): String =
+    snapshot.smartPrime.grokLeaseLabel(remainingIfNull = 0L) ?: "EXPIRED"
 
 private fun siblingContext(bucket: QuotaBucket): String = when (bucket.id) {
     "gemini-argon-wtu-weekly" -> "Planner · Gemini 4 Argon"
