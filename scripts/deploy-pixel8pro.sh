@@ -119,7 +119,13 @@ adb_server_log() {
     printf '%s\n' "$tmp_log"
     return 0
   fi
-  printf '/tmp/adb.%s.log\n' "$(id -u)"
+  # No log yet: name the file a freshly started adb server will write (it follows TMPDIR,
+  # which on macOS is DARWIN_USER_TEMP_DIR), not a /tmp path it never touches.
+  if [[ -n "$darwin_tmp" ]]; then
+    printf '%s\n' "${darwin_tmp%/}/adb.$(id -u).log"
+  else
+    printf '%s\n' "$tmp_log"
+  fi
 }
 
 # Detect an expired Wireless ADB TLS pairing: the endpoint still accepts TCP (so it
@@ -155,7 +161,10 @@ import errno
 import socket
 import sys
 
-host, port = sys.argv[1], int(sys.argv[2])
+try:
+    host, port = sys.argv[1], int(sys.argv[2])
+except (IndexError, ValueError):
+    sys.exit(1)
 try:
     sock = socket.create_connection((host, port), timeout=2.0)
     sock.close()
@@ -197,14 +206,16 @@ ensure_adb_server_can_reach() {
   before="$(adb_log_line_count "$log")"
   adb connect "$ep" >/dev/null 2>&1 || true
   appended="$(adb_log_appended_since "$log" "$before")"
-  if printf '%s\n' "$appended" | grep -q "No route to host" && tcp_reachable "$ep"; then
+  if [[ "$appended" == *"No route to host"* ]] && tcp_reachable "$ep"; then
     echo "==> NOTE: adb server cannot reach $ip (No route to host) but the phone answers a plain socket — the adb server lacks macOS Local Network access. Restarting adb server once..."
     adb kill-server >/dev/null 2>&1 || true
     adb start-server >/dev/null 2>&1 || true
+    # The restarted server may log to a different file than the stale one did.
+    log="$(adb_server_log)"
     before="$(adb_log_line_count "$log")"
     adb connect "$ep" >/dev/null 2>&1 || true
     appended="$(adb_log_appended_since "$log" "$before")"
-    if printf '%s\n' "$appended" | grep -q "No route to host"; then
+    if [[ "$appended" == *"No route to host"* ]]; then
       echo "ERROR: adb server still cannot reach $ip (No route to host) after restart. Grant macOS Local Network access to the app that runs adb in System Settings -> Privacy & Security -> Local Network, then retry. No pairing code was used." >&2
       exit 1
     fi

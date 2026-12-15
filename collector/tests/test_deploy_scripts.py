@@ -303,6 +303,18 @@ class WirelessPairingTest(_DeployFixture):
         self.assertEqual(calls.count("kill-server"), 1, calls)
         self.assertFalse(any(c.startswith("pair ") for c in calls), calls)
         self.assertIn("Local Network", result.stderr)
+        self.assertNotIn("6-digit", result.stdout)
+
+    def test_stale_no_route_line_from_before_the_probe_is_ignored(self):
+        # Only lines the probe itself appends count: an old block already fixed must not
+        # trigger a restart.
+        with open(self.server_log, "w", encoding="utf-8") as fh:
+            fh.write("connect failed: No route to host\n")
+        result = self._wireless()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self._calls()
+        self.assertNotIn("kill-server", calls)
+        self.assertIn(f"pair {self.PAIR_ADDR} {self.CODE}", calls)
 
     def test_no_route_with_unreachable_probe_does_not_restart(self):
         result = self._wireless(
