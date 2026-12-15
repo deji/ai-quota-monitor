@@ -3,7 +3,9 @@ package com.aiquotamonitor.data
 import com.aiquotamonitor.domain.model.QuotaSnapshot
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QuotaSnapshotJsonTest {
@@ -188,6 +190,50 @@ class QuotaSnapshotJsonTest {
         assertNotNull(grok)
         assertEquals(emptyList<String>(), grok!!.productBreakdown.map { it.product })
         assertEquals(null, snapshot.providers.single().sourceCheckedAt)
+    }
+
+    @Test
+    fun testSmartPrimeSignInRequiredParsesAndDefaultsFalse() {
+        val signedOutJson = """
+        {
+          "schemaVersion": 1,
+          "capturedAt": "2026-11-01T16:27:47Z",
+          "host": "collector",
+          "smartPrime": {
+            "policy": "active_hours_or_manual",
+            "activeHoursStart": "08:00",
+            "activeHoursEnd": "22:00",
+            "grokTokenExpiresAt": null,
+            "grokTokenRemainingSeconds": 0,
+            "lastPrimedAt": null,
+            "primed": false,
+            "reason": "signed_out",
+            "signInRequired": true
+          },
+          "providers": []
+        }
+        """.trimIndent()
+
+        val signedOut = json.decodeFromString<QuotaSnapshot>(signedOutJson)
+        assertTrue(signedOut.smartPrime.signInRequired)
+        assertEquals("signed_out", signedOut.smartPrime.reason)
+
+        val legacyJson = """
+        {
+          "schemaVersion": 1,
+          "capturedAt": "2026-11-01T16:27:47Z",
+          "host": "collector",
+          "smartPrime": {
+            "reason": "token_healthy",
+            "primed": false
+          },
+          "providers": []
+        }
+        """.trimIndent()
+
+        val legacy = json.decodeFromString<QuotaSnapshot>(legacyJson)
+        assertFalse(legacy.smartPrime.signInRequired)
+        assertEquals("token_healthy", legacy.smartPrime.reason)
     }
 
     @Test

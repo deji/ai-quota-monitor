@@ -15,6 +15,7 @@ import com.aiquotamonitor.domain.model.QuotaBucket
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
 import com.aiquotamonitor.domain.model.SmartPrimeStatus
+import com.aiquotamonitor.domain.model.grokLeaseLabel
 import com.aiquotamonitor.widget.widgetHealthColor
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
@@ -1428,12 +1429,17 @@ class QuotaRepositoryImplTest {
         )
         .map { it.id }
 
-    private fun grokLeaseLabel(seconds: Long?, primed: Boolean): String? =
+    private fun grokLeaseLabel(
+        seconds: Long?,
+        primed: Boolean,
+        signInRequired: Boolean = false
+    ): String? =
         SeedData.createSeedSnapshot()
             .copy(
                 smartPrime = SmartPrimeStatus(
                     grokTokenRemainingSeconds = seconds,
-                    primed = primed
+                    primed = primed,
+                    signInRequired = signInRequired
                 )
             )
             .resolveWideProviderGroups(defaultHidden)
@@ -1721,6 +1727,50 @@ class QuotaRepositoryImplTest {
         assertEquals("1m TTL", grokLeaseLabel(seconds = 45L, primed = false))
         assertEquals("88m TTL", grokLeaseLabel(seconds = 5280L, primed = false))
         assertEquals("350m TTL", grokLeaseLabel(seconds = 21054L, primed = true))
+    }
+
+    @Test
+    fun testGrokLeaseLabelSignInTakesPrecedence() {
+        assertEquals("SIGN IN", grokLeaseLabel(seconds = null, primed = false, signInRequired = true))
+        assertEquals("SIGN IN", grokLeaseLabel(seconds = 0L, primed = true, signInRequired = true))
+        assertEquals("SIGN IN", grokLeaseLabel(seconds = 0L, primed = false, signInRequired = true))
+        assertEquals("SIGN IN", grokLeaseLabel(seconds = 5400L, primed = true, signInRequired = true))
+
+        val signedOut = SmartPrimeStatus(
+            grokTokenRemainingSeconds = 5400L,
+            primed = true,
+            signInRequired = true
+        )
+        assertEquals("SIGN IN", signedOut.grokLeaseLabel(remainingIfNull = 0L))
+        assertEquals("SIGN IN", signedOut.grokLeaseLabel())
+
+        val nullRemaining = SmartPrimeStatus(grokTokenRemainingSeconds = null, primed = false)
+        assertEquals("EXPIRED", nullRemaining.grokLeaseLabel(remainingIfNull = 0L))
+        assertNull(nullRemaining.grokLeaseLabel())
+    }
+
+    @Test
+    fun testPrimeGrokSignedOutSetsActionableSyncError() = runTest {
+        val signedOutPrime = SmartPrimeStatus(
+            grokTokenRemainingSeconds = 0L,
+            primed = false,
+            reason = "signed_out",
+            signInRequired = true
+        )
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = FakeTailscaleClient(mockPrimeStatus = signedOutPrime),
+            gistClient = FakeGistClient()
+        )
+        repository.updateSettings(SyncSettings(tailscaleUrl = "http://100.115.92.2:8080"))
+
+        val result = repository.primeGrok()
+
+        assertTrue(result.isSuccess)
+        assertEquals(
+            "Grok CLI signed out — run grok login on the collector Mac",
+            repository.syncErrorFlow.value
+        )
     }
 
     @Test

@@ -526,6 +526,7 @@ class TestCollectorProviderParsers(unittest.TestCase):
         self.assertEqual(reviewer["label"], "Grok Unified")
         self.assertEqual(reviewer["primaryBucketId"], "grok-weekly-credits")
         self.assertEqual(reviewer["remainingPercent"], 45.0)
+        self.assertIs(snapshot["smartPrime"]["signInRequired"], False)
 
     @patch("urllib.request.urlopen")
     def test_grok_collect_parse_error_on_200_without_numeric_usage(self, mock_urlopen):
@@ -541,6 +542,13 @@ class TestCollectorProviderParsers(unittest.TestCase):
             data, err = prov.collect()
             self.assertIsNone(data)
             self.assertEqual(err, "parse_error")
+
+    def test_grok_collect_missing_auth_returns_sign_in_required(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = os.path.join(tmpdir, "missing-auth.json")
+            data, err = GrokProvider(auth_path=missing).collect()
+        self.assertIsNone(data)
+        self.assertEqual(err, "sign_in_required")
 
     @patch("collector.providers.AgyProvider.collect", return_value=({}, None))
     @patch("collector.providers.OpencodeGoProvider.collect", return_value=({}, None))
@@ -700,6 +708,71 @@ class TestSmartPrimeLogic(unittest.TestCase):
         )
         self.assertFalse(res_healthy["primed"])
         self.assertEqual(res_healthy["reason"], "token_healthy")
+        self.assertFalse(res_healthy["signInRequired"])
+
+    def _write_stub_grok(self, tmpdir, stderr_text, exit_code):
+        path = os.path.join(tmpdir, "grok-stub")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                f"echo '{stderr_text}' >&2\n"
+                f"exit {exit_code}\n"
+            )
+        os.chmod(path, 0o755)
+        return path
+
+    def test_missing_auth_reports_signed_out_without_subprocess(self):
+        tz_utc = datetime.timezone.utc
+        now_dt = datetime.datetime(2026, 11, 1, 14, 0, 0, tzinfo=tz_utc)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = os.path.join(tmpdir, "missing-auth.json")
+            with patch("collector.smart_prime.subprocess.run") as mock_run:
+                res = evaluate_smart_prime(
+                    auth_path=missing,
+                    force=True,
+                    now=now_dt,
+                    tz=tz_utc,
+                )
+                mock_run.assert_not_called()
+        self.assertEqual(res["reason"], "signed_out")
+        self.assertTrue(res["signInRequired"])
+        self.assertFalse(res["primed"])
+
+    def test_forced_prime_signed_out_stderr_maps_to_signed_out(self):
+        tz_utc = datetime.timezone.utc
+        now_dt = datetime.datetime(2026, 11, 1, 3, 0, 0, tzinfo=tz_utc)
+        auth = {"expires_at": "2026-11-01T03:10:00Z", "key": "dummy"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub = self._write_stub_grok(tmpdir, "Error: Not signed in.", 1)
+            res = evaluate_smart_prime(
+                auth_data=auth,
+                force=True,
+                now=now_dt,
+                tz=tz_utc,
+                grok_bin=stub,
+            )
+        self.assertEqual(res["reason"], "signed_out")
+        self.assertTrue(res["signInRequired"])
+        self.assertFalse(res["primed"])
+        self.assertNotIn("Not signed in", json.dumps(res))
+
+    def test_forced_prime_other_nonzero_exit_is_not_signed_out(self):
+        tz_utc = datetime.timezone.utc
+        now_dt = datetime.datetime(2026, 11, 1, 3, 0, 0, tzinfo=tz_utc)
+        auth = {"expires_at": "2026-11-01T03:10:00Z", "key": "dummy"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub = self._write_stub_grok(tmpdir, "some other failure", 2)
+            res = evaluate_smart_prime(
+                auth_data=auth,
+                force=True,
+                now=now_dt,
+                tz=tz_utc,
+                grok_bin=stub,
+            )
+        self.assertEqual(res["reason"], "prime_subprocess_failed_exit_2")
+        self.assertFalse(res["signInRequired"])
+        self.assertFalse(res["primed"])
+        self.assertNotIn("some other failure", json.dumps(res))
 
 
 class TestCryptoRelay(unittest.TestCase):

@@ -255,7 +255,11 @@ class QuotaRepositoryImpl(
                     _syncErrorFlow.value = null
                     applyNewSnapshot(freshSnapshot, connectionStateFor(candidate.path), generation)
                     if (!freshSnapshot.smartPrime.primed) {
-                        _syncErrorFlow.value = "Grok token not primed: ${freshSnapshot.smartPrime.reason}"
+                        _syncErrorFlow.value = if (freshSnapshot.smartPrime.signInRequired) {
+                            "Grok CLI signed out — run grok login on the collector Mac"
+                        } else {
+                            "Grok token not primed: ${freshSnapshot.smartPrime.reason}"
+                        }
                     }
                     return@withLock Result.success(freshSnapshot.smartPrime)
                 } catch (e: Exception) {
