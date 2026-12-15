@@ -98,21 +98,116 @@ phone_attached() {
   attached_devices | grep -qvE '^emulator-[0-9]+$'
 }
 
+# Resolve the adb server log once for every diagnostic that inspects it.
+adb_server_log() {
+  if [[ -n "${AQM_ADB_LOG:-}" ]]; then
+    printf '%s\n' "$AQM_ADB_LOG"
+    return 0
+  fi
+  local darwin_tmp=""
+  darwin_tmp="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+  if [[ -n "$darwin_tmp" ]]; then
+    local darwin_log="${darwin_tmp%/}/adb.$(id -u).log"
+    if [[ -f "$darwin_log" ]]; then
+      printf '%s\n' "$darwin_log"
+      return 0
+    fi
+  fi
+  local tmp_log="${TMPDIR:-/tmp}"
+  tmp_log="${tmp_log%/}/adb.$(id -u).log"
+  if [[ -f "$tmp_log" ]]; then
+    printf '%s\n' "$tmp_log"
+    return 0
+  fi
+  printf '/tmp/adb.%s.log\n' "$(id -u)"
+}
+
 # Detect an expired Wireless ADB TLS pairing: the endpoint still accepts TCP (so it
 # looks "reachable"), but the device no longer trusts this Mac's ADB key and adb
 # logs SSLV3_ALERT_CERTIFICATE_UNKNOWN. Silently retrying `adb connect` never fixes it.
 warn_if_wireless_tls_pairing_expired() {
   local ep="${1:-}"
-  local adb_log="${TMPDIR%/}/adb.$(id -u).log"
-  if [[ ! -f "$adb_log" ]]; then
-    adb_log="/tmp/adb.$(id -u).log"
-  fi
+  local adb_log
+  adb_log="$(adb_server_log)"
   if [[ ! -f "$adb_log" ]]; then
     return 0
   fi
   if tail -n 25 "$adb_log" 2>/dev/null | grep -q "SSLV3_ALERT_CERTIFICATE_UNKNOWN"; then
     echo "==> NOTE: Pixel 8 Pro is reachable at $ep, but Wireless ADB TLS certificate failed (SSLV3_ALERT_CERTIFICATE_UNKNOWN — pairing expired)."
     echo "==> Tap 'Pair device with pairing code' in Developer Options -> Wireless debugging and run: adb pair <ip>:<pairing-port> <6-digit-code>"
+  fi
+}
+
+# Non-adb TCP probe (2s timeout). A refused connection still proves the host answered,
+# so ECONNREFUSED counts as reachable; timeout/no-route do not.
+tcp_reachable() {
+  local ep="${1:-}"
+  local host="${ep%:*}"
+  local port="${ep##*:}"
+  if [[ -n "${AQM_TCP_PROBE:-}" ]]; then
+    if "$AQM_TCP_PROBE" "$host" "$port"; then
+      return 0
+    fi
+    return 1
+  fi
+  python3 - "$host" "$port" <<'PY'
+import errno
+import socket
+import sys
+
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    sock = socket.create_connection((host, port), timeout=2.0)
+    sock.close()
+    sys.exit(0)
+except ConnectionRefusedError:
+    sys.exit(0)
+except OSError as exc:
+    if exc.errno == errno.ECONNREFUSED:
+        sys.exit(0)
+    sys.exit(1)
+PY
+}
+
+adb_log_line_count() {
+  local log="$1"
+  if [[ -f "$log" ]]; then
+    wc -l < "$log" | tr -d ' '
+  else
+    printf '0\n'
+  fi
+}
+
+adb_log_appended_since() {
+  local log="$1"
+  local before="$2"
+  if [[ -f "$log" ]]; then
+    tail -n "+$((before + 1))" "$log" 2>/dev/null || true
+  fi
+}
+
+# A long-running adb server started by a process without macOS Local Network permission
+# logs `No route to host` even though the phone answers a plain socket. Detect that,
+# restart the adb server once, and fail before spending a single-use pairing code.
+ensure_adb_server_can_reach() {
+  local ep="${1:-}"
+  local ip="${ep%:*}"
+  local log before appended
+  log="$(adb_server_log)"
+  before="$(adb_log_line_count "$log")"
+  adb connect "$ep" >/dev/null 2>&1 || true
+  appended="$(adb_log_appended_since "$log" "$before")"
+  if printf '%s\n' "$appended" | grep -q "No route to host" && tcp_reachable "$ep"; then
+    echo "==> NOTE: adb server cannot reach $ip (No route to host) but the phone answers a plain socket — the adb server lacks macOS Local Network access. Restarting adb server once..."
+    adb kill-server >/dev/null 2>&1 || true
+    adb start-server >/dev/null 2>&1 || true
+    before="$(adb_log_line_count "$log")"
+    adb connect "$ep" >/dev/null 2>&1 || true
+    appended="$(adb_log_appended_since "$log" "$before")"
+    if printf '%s\n' "$appended" | grep -q "No route to host"; then
+      echo "ERROR: adb server still cannot reach $ip (No route to host) after restart. Grant macOS Local Network access to the app that runs adb in System Settings -> Privacy & Security -> Local Network, then retry. No pairing code was used." >&2
+      exit 1
+    fi
   fi
 }
 
@@ -197,8 +292,9 @@ if [[ "$WIRELESS_PAIR" -eq 1 ]]; then
   echo "=== Pixel 8 Pro Wireless ADB Setup ==="
   echo "1. On your Pixel 8 Pro: Settings -> System -> Developer options -> Wireless debugging (toggle ON & tap into it)."
   echo "2. If not yet paired with this Mac, tap 'Pair device with pairing code'."
-  read -r -p "Enter Pairing IP:Port (or press Enter if already paired): " PAIR_ADDR
+  read -r -p "Enter the phone's Wi-Fi IP and the port shown inside the pairing dialog (IP:port, not the connect port; or press Enter if already paired): " PAIR_ADDR
   if [[ -n "$PAIR_ADDR" ]]; then
+    ensure_adb_server_can_reach "$PAIR_ADDR"
     read -r -p "Enter 6-digit Wi-Fi pairing code: " PAIR_CODE
     adb pair "$PAIR_ADDR" "$PAIR_CODE"
   fi
