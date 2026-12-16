@@ -75,7 +75,11 @@ ALLOWED_EMAIL_DOMAINS = (
     "bots.invalid",
     "users.noreply.github.com",
 )
-ALLOWED_EMAIL_EXACT = ("noreply@github.com",)
+# noreply@anthropic.com is the shared bot address in Claude Code's default
+# Co-Authored-By trailer; agent-workflow-kit >= 1.12.3 allows exactly it (and
+# its own test-workflow.sh fixtures embed it). Any other anthropic.com mailbox
+# is still refused.
+ALLOWED_EMAIL_EXACT = ("noreply@github.com", "noreply@anthropic.com")
 
 
 class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
@@ -206,10 +210,12 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             "someone@example.invalid",
             "noreply@github.com",
             "4242+deji@users.noreply.github.com",
+            "noreply@anthropic.com",
         ]
         rejected = [
             "bot@bots.example",
             "someone@github.com",
+            "someone@" + "anthropic.com",
         ]
 
         def is_allowed(address):

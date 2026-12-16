@@ -10,7 +10,8 @@ set -euo pipefail
 #    - ## [REVIEW]
 #    - ## [LESSONS]
 #    The [LESSONS] comment records each lesson as a guardrail, as far left as it
-#    will go (script/test/lint/hook/ci, then skill, then docs/memory), or says
+#    will go (script/test/lint/hook/ci, then skill, then docs/memory; a harness's
+#    private memory alone is never enough), or says
 #    "No new lessons: <reason>". `verify` refuses a close without it unless
 #    LESSONS_REQUIRED="false" opts the repository out.
 # 3. Every outgoing issue title/body/comment is scrubbed by .githooks/commit-msg
@@ -35,6 +36,12 @@ set -euo pipefail
 # A repository whose history was rewritten can set FORBID_COMMIT_HASHES="true":
 # `comment` then refuses a body that cites a commit hash which resolves locally,
 # because that hash will go stale.
+#
+# Coordinator models (COORDINATOR_MODELS, space-separated shell globs) delegate
+# implementation to a worker tier; they do not implement an issue themselves.
+# `comment` and `verify` refuse an [IMPLEMENTATION] stage from one of those
+# models unless the body carries a "Coordinator-implemented: <reason>" line.
+# `--human` is exempt, and an empty COORDINATOR_MODELS disables the guard.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
@@ -101,6 +108,52 @@ fi
 if [[ "$FORBID_COMMIT_HASHES" != "true" ]]; then
   FORBID_COMMIT_HASHES="false"
 fi
+
+# Models that coordinate and delegate instead of implementing. Space-separated
+# shell globs, read as data like the other settings.
+# A missing key keeps the kit default; an explicit empty value disables the tripwire.
+if [[ "${AWK_COORDINATOR_MODELS+set}" == "set" ]]; then
+  COORDINATOR_MODELS="$AWK_COORDINATOR_MODELS"
+elif [[ "${AQM_COORDINATOR_MODELS+set}" == "set" ]]; then
+  COORDINATOR_MODELS="$AQM_COORDINATOR_MODELS"
+else
+  COORDINATOR_MODELS="$(conf_get COORDINATOR_MODELS "claude-opus-* gemini-4-neon*")"
+fi
+
+# True when the model is one of those coordinator tiers. Model and patterns are
+# compared lowercased, and pathname expansion is off for the loop so a pattern
+# can never match a file in the working tree.
+is_coordinator_model() {
+  local model
+  local pattern
+  local had_noglob=0
+  [[ -n "$COORDINATOR_MODELS" ]] || return 1
+  model="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$-" in
+    *f*) had_noglob=1 ;;
+  esac
+  set -f
+  for pattern in $COORDINATOR_MODELS; do
+    if [[ -z "$pattern" ]]; then
+      continue
+    fi
+    pattern="$(printf '%s' "$pattern" | tr '[:upper:]' '[:lower:]')"
+    case "$model" in
+      $pattern)
+        [[ "$had_noglob" -eq 1 ]] || set +f
+        return 0
+        ;;
+    esac
+  done
+  [[ "$had_noglob" -eq 1 ]] || set +f
+  return 1
+}
+
+# An [IMPLEMENTATION] stage from a coordinator model must say on its own line
+# why the coordinator implemented, with a non-empty reason.
+has_coordinator_implemented_line() {
+  printf '%s\n' "$1" | grep -Eq '^Coordinator-implemented:[[:blank:]]+[^[:space:]]'
+}
 
 # Fail closed on an invalid ERE: grep exits 2 for a broken pattern, and treating
 # that as "no match" would silently disable UI evidence.
@@ -301,8 +354,10 @@ is now encoded. Lead with the lesson, then the guard that proves it:
 Kinds are script, test, lint, hook, ci, skill, docs, memory, or issue #<number>,
 and several may be comma-separated. Push each lesson as far left as it will go:
 script/test/lint/hook/ci first, then skill, then docs/memory. A lesson encoded
-only in docs or memory must add "why not further left: <reason>". Work that
-taught nothing says so with a reason:
+only in docs or memory must add "why not further left: <reason>", and a lesson
+encoded only in memory is refused: a harness's private memory is invisible to
+other agents, so also encode it in the repository. Work that taught nothing says
+so with a reason:
   No new lessons: the fix was a one-line typo with no new failure mode.
 A stage comment is never posted twice: an identical body already on the issue
 makes `comment` print "Already posted: <url>" and exit 0.
@@ -330,6 +385,13 @@ Use 'Refs #<number>' in commits and comments. GitHub auto-closing keywords
 When .agent-workflow.conf sets FORBID_COMMIT_HASHES="true", `comment` refuses a
 body that cites a commit hash which resolves locally: a rewritten history makes
 that hash go stale, so describe the change in prose instead.
+
+A coordinator model listed in COORDINATOR_MODELS (space-separated shell globs,
+default "claude-opus-* gemini-4-neon*") delegates implementation to a worker
+tier. `comment` refuses an implementation stage from one of those models, and
+`verify` refuses it on the issue, unless the body carries a line:
+  Coordinator-implemented: trivial, 12 lines
+`--human` is exempt. An empty COORDINATOR_MODELS disables the guard.
 EOF
   exit 1
 }
@@ -353,6 +415,9 @@ case "$CMD" in
     fi
     check_hygiene_text "$TITLE"
     check_hygiene_text "$BODY"
+    if [[ -n "$LABELS" ]]; then
+      check_hygiene_text "$LABELS"
+    fi
     if ! "$CHECK_TITLE" --event issues --title "$TITLE" --body "$BODY"; then
       echo "ERROR: Refusing to create the issue: an agent-authored issue title must read '[<agent>] <summary>' or '[<agent> <model> <effort>] <summary>'." >&2
       exit 1
@@ -749,6 +814,14 @@ PY
         CONTRIBUTOR="_Contributor: \`${AGENT}\` (\`${MODEL}\`)_"
       fi
     fi
+    # The coordinator plans, delegates and reviews; it does not implement its
+    # own issue. Only an explicit, reasoned exception passes.
+    if [[ "$STAGE_UPPER" == "IMPLEMENTATION" && "$HUMAN" -eq 0 ]] && is_coordinator_model "$MODEL"; then
+      if ! has_coordinator_implemented_line "$BODY"; then
+        echo "ERROR: Refusing the [IMPLEMENTATION] stage: '$MODEL' is a coordinator model (COORDINATOR_MODELS), and a coordinator delegates implementation to a worker tier. See the Implementation tripwire in the t3-cheap-workers / orca-cheap-workers skill. If this task was genuinely trivial, add a line 'Coordinator-implemented: trivial, N lines' with the reason." >&2
+        exit 1
+      fi
+    fi
     if [[ "$STAGE_UPPER" == "TESTING" ]]; then
       receipt="$EVIDENCE_ROOT/.agent-ui-evidence/$ISSUE_NUM/receipt"
       receipt_mode=""
@@ -991,8 +1064,9 @@ PY
       exit 1
     fi
     FIRST_REFS_COMMIT="$(printf '%s\n' "$refs_log" | sed '/^$/d' | sort -n | head -n 1)"
-    python3 - "$ISSUE_NUM" "$ISSUE_JSON_TMP" "$FIRST_REFS_COMMIT" "$LESSONS_REQUIRED" <<'PY'
+    python3 - "$ISSUE_NUM" "$ISSUE_JSON_TMP" "$FIRST_REFS_COMMIT" "$LESSONS_REQUIRED" "$COORDINATOR_MODELS" <<'PY'
 import datetime
+import fnmatch
 import json
 import re
 import sys
@@ -1012,10 +1086,22 @@ except ValueError:
 
 STAGES = ("PLAN", "IMPLEMENTATION", "TESTING", "REVIEW")
 LESSONS_REQUIRED = len(sys.argv) > 4 and sys.argv[4].strip().lower() == "true"
+COORDINATOR_MODELS = sys.argv[5].split() if len(sys.argv) > 5 else []
 if LESSONS_REQUIRED:
     STAGES = STAGES + ("LESSONS",)
 HEADER_RE = re.compile(r"^## \[(" + "|".join(STAGES) + r")\][ \t]*$")
 CONTRIBUTOR_RE = re.compile(r"(?m)^_Contributor:[ \t]+.+_[ \t]*$")
+# The model is the first value in "(<model>, ...)", backticks optional.
+CONTRIBUTOR_MODEL_RE = re.compile(r"\(`?([^`,)\s]+)`?")
+# A coordinator that implemented anyway says why on its own line, with a reason.
+COORDINATOR_REASON_RE = re.compile(r"(?m)^Coordinator-implemented:[ \t]+\S")
+COORDINATOR_HELP = (
+    "A coordinator model delegates implementation to a worker tier; the "
+    "Implementation tripwire in\nthe t3-cheap-workers / orca-cheap-workers "
+    "skill owns the rule. Genuine exceptions say\n"
+    "'Coordinator-implemented: trivial, N lines' or 'Coordinator-implemented: "
+    "all implementer tiers exhausted'\n(which means escalate first)."
+)
 
 # A [LESSONS] body is valid when it either states why there is nothing to
 # record, or encodes at least one lesson at a concrete location.
@@ -1041,7 +1127,9 @@ LESSON_HELP = (
     "  %s\n"
     "Push every lesson as far left as it will go: script/test/lint/hook/ci first,\n"
     "then skill, then docs/memory. A lesson encoded only in docs or memory must\n"
-    "add 'why not further left: <reason>'. Work that taught nothing says so with a\n"
+    "add 'why not further left: <reason>'. Memory alone is never enough: a\n"
+    "harness's private memory is invisible to other agents, so also encode the\n"
+    "lesson in the repository. Work that taught nothing says so with a\n"
     "reason, e.g. 'No new lessons: the fix was a one-line typo with no new failure mode.'"
     % LESSON_EXAMPLE
 )
@@ -1180,6 +1268,41 @@ if order_errors:
     )
     sys.exit(1)
 
+# A coordinator model may implement only when its [IMPLEMENTATION] stage says
+# why. The worker skills own the rule; this is its deterministic half.
+if COORDINATOR_MODELS:
+    offenders = []
+    for comment in comments:
+        body = (comment.get("body") or "").lstrip("\r\n")
+        if not body:
+            continue
+        match = HEADER_RE.match(body.splitlines()[0])
+        if not match or match.group(1) != "IMPLEMENTATION":
+            continue
+        if COORDINATOR_REASON_RE.search(body):
+            continue
+        contributor = CONTRIBUTOR_RE.search(body)
+        if not contributor:
+            continue
+        model_match = CONTRIBUTOR_MODEL_RE.search(contributor.group(0))
+        if not model_match:
+            continue
+        model = model_match.group(1)
+        if any(
+            fnmatch.fnmatchcase(model.lower(), pattern.lower())
+            for pattern in COORDINATOR_MODELS
+        ):
+            offenders.append(model)
+    if offenders:
+        print(
+            "ERROR: GitHub Issue #%s has an [IMPLEMENTATION] stage from a coordinator "
+            "model (%s) without a 'Coordinator-implemented: <reason>' line."
+            % (data.get("number"), ", ".join(sorted(set(offenders)))),
+            file=sys.stderr,
+        )
+        print(COORDINATOR_HELP, file=sys.stderr)
+        sys.exit(1)
+
 # Lessons must be encoded as guardrails before the issue can close.
 if LESSONS_REQUIRED:
     latest_body = ""
@@ -1242,6 +1365,23 @@ if LESSONS_REQUIRED:
                 "'No new lessons: <reason>' line." % data.get("number"),
                 file=sys.stderr,
             )
+        print(LESSON_HELP, file=sys.stderr)
+        sys.exit(1)
+
+    memory_only = [
+        line
+        for line, kinds in lessons
+        if set(kinds) == {"memory"}
+    ]
+    if memory_only:
+        print(
+            "ERROR: GitHub Issue #%s encodes a lesson only in private memory. A "
+            "harness's memory is invisible to other agents; also encode it in the "
+            "repository (script/test/lint/hook/ci/skill/docs)." % data.get("number"),
+            file=sys.stderr,
+        )
+        for line in memory_only:
+            print("  %s" % line.strip(), file=sys.stderr)
         print(LESSON_HELP, file=sys.stderr)
         sys.exit(1)
 

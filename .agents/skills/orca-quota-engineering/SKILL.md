@@ -20,7 +20,7 @@ Non-trivial work is coordinated through the harness's global skill — `t3-cheap
 
 ### GitHub Issue-First Lifecycle (`scripts/gh-issue-workflow.sh`) & Review Gates
 
-The kit (1.10.0) owns the loop; settings are data in `.agent-workflow.conf`, and stage 0 triage is `scripts/gh-triage.py`.
+The kit (1.15.0) owns the loop; settings are data in `.agent-workflow.conf`, and stage 0 triage is `scripts/gh-triage.py`. Coordinator models (`COORDINATOR_MODELS`, default `claude-opus-* gemini-4-neon*`) cannot post `[IMPLEMENTATION]` without a `Coordinator-implemented: <reason>` line, and a `[LESSONS]` line encoded only in `memory` is refused: put shared facts in the repo. After a kit upgrade, run the whole `verify-all.sh`, because the repo's own hygiene allowlist in `collector/tests/test_repo_hygiene.py` must accept any address the kit's templates embed (for example `noreply@anthropic.com`).
 1. **Gate 0 — Issue + `## [PLAN]` (before code):**
    ```bash
    ./scripts/gh-issue-workflow.sh create "[t3-code] <title>" "<description>" "enhancement"
