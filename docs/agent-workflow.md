@@ -20,6 +20,14 @@ comments and labels only, never edits code or deploys.
   not planned. `[TRIAGE]` is not a lifecycle stage, so `verify` ignores it.
 - Optional `.agent-workflow.conf` keys: `TRIAGE_LIMIT` (default `3`) and
   `TRIAGE_MIN_AGE_MINUTES` (default `15`).
+- `parked`: the owner parks an issue with the `parked` label, and triage skips
+  it. The parking comment says what would bring it back, on a line of its own:
+  `Unpark when: <condition>`. The convention is not enforced.
+  `./scripts/gh-triage.py parked` lists open parked issues read-only, with the
+  days since the label was added and the newest `Unpark when:` line, or
+  `no unpark condition`; `--repos-file <path>` runs it over a list of
+  repositories (such as `agent-workflow-kit/rollout-repos`), and `--json` prints
+  machine-readable rows. Unparking stays the owner's call: remove the label.
 
 ## The Issue-First loop
 
@@ -50,7 +58,8 @@ Every bug or feature follows the GitHub Issue-First Workflow enforced by
   --agent <reviewer-agent> --model <reviewer-model> --effort medium
 
 # 4. Record the lessons stage: one encoded guard per lesson (script/test/lint/
-#    hook/ci first, then skill, then docs/memory), or "No new lessons: <reason>".
+#    hook/ci first, then skill, then docs/memory; memory alone is refused), or
+#    "No new lessons: <reason>".
 ./scripts/gh-issue-workflow.sh comment <issue-number> lessons "<what the issue taught, and where each lesson is now encoded>" \
   --agent <coordinator-agent> --model <coordinator-model> --effort high
 
@@ -72,6 +81,18 @@ A repository whose history was rewritten can set `FORBID_COMMIT_HASHES="true"`
 in `.agent-workflow.conf`: `comment` then refuses a body that cites a commit
 hash which resolves locally, because the hash will go stale. Describe the change
 in prose instead.
+
+A coordinator model plans, delegates and reviews; it does not implement its own
+issue. `COORDINATOR_MODELS` in `.agent-workflow.conf` lists those models as
+space-separated shell globs. `comment` refuses an `[IMPLEMENTATION]` stage from
+one of them, and `verify` refuses the same on the issue by reading the
+`_Contributor:_` line, unless the body carries a line giving the reason:
+
+```text
+Coordinator-implemented: trivial, 12 lines
+```
+
+`--human` is exempt, and an empty `COORDINATOR_MODELS` disables the guard.
 
 ### UI evidence
 
@@ -126,6 +147,12 @@ GitHub auto-closing keywords (even on merges, and even with
 `AWK_SKIP_ISSUE_REF=1`); a non-bot `Co-authored-by:` trailer whenever the author
 or committer is bot-shaped; and the UI before-shot receipt when UI evidence is
 enabled.
+
+The repository's own `.githooks/commit-msg.d/` checks run inside `commit-msg`
+after the kit's, with the message path as `$1`, so they also see every issue
+title, body, label and comment the workflow scripts post, and every message
+`pre-push` audits. An entry that can't run, or exits non-zero, refuses the text.
+The kit never writes there.
 
 The repository's own `.githooks/pre-push.d/` checks run on `git push` after the
 kit's range audit and `pre-commit`, receiving git's remote name/URL as arguments

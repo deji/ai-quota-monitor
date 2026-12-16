@@ -69,6 +69,7 @@ never sourced by any script.
   `issue #<n>`, optionally comma-separated. A lesson encoded only in docs or
   memory must add `why not further left: <reason>`; work that taught nothing says
   `No new lessons: <reason>`. `LESSONS_REQUIRED="false"` opts a repository out.
+- A harness's private memory (Claude memory, Antigravity knowledge, …) is invisible to the other agents working here. Anything another agent would need — owner preferences, traps, rules — goes into the repository in the same change; `memory` alone never satisfies `[LESSONS]`.
 - Commits use `Refs #<n>`, never a GitHub auto-closing keyword (`Closes`,
   `Fixes`, `Resolves`, …). The issue closes only through
   `./scripts/gh-issue-workflow.sh close <n>` after all five stages exist, in

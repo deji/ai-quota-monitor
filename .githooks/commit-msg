@@ -4,11 +4,12 @@
 # The message file in $1 is never modified: this hook only reads it and exits
 # non-zero on a violation.
 #
-# Four checks, in order:
+# Five checks, in order:
 #   1. secret / personal-identifier / local-path hygiene   (always runs)
 #   2. no auto-closing keywords (always runs) + issue ref  (AWK_SKIP_ISSUE_REF=1 skips the ref only)
 #   3. bot (agent/model) attribution                       (AWK_SKIP_ATTRIBUTION=1 skips)
 #   4. UI before-shot receipt for a staged UI change       (only when UI evidence is enabled)
+#   5. the repository's own .githooks/commit-msg.d/* checks (always run; fail closed)
 #
 # Settings come from `.agent-workflow.conf` at the repository root. That file is
 # data only: it is parsed key by key below and never sourced.
@@ -160,6 +161,7 @@ for addr in $(grep -Eo '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$messag
   case "$lower" in
     *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid) ;;
     noreply@github.com) ;;
+    noreply@anthropic.com) ;;
     *@users.noreply.github.com) ;;
     git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht) ;;
     *) bad_emails="$bad_emails $addr" ;;
@@ -245,6 +247,9 @@ is_bot_shaped() {
 
   case "$_bot_email" in
     *@bots.invalid) return 0 ;;
+    # Claude Code's default co-author trailer is an agent, never the human
+    # owner a bot commit must name.
+    noreply@anthropic.com) return 0 ;;
     *'[bot]'*) return 0 ;;
   esac
   case "$_bot_name" in
@@ -392,5 +397,64 @@ if [ "$ui_enabled" = "true" ] && [ -n "$ui_path_regex" ] && \
     fi
   fi
 fi
+
+# --------------------------------------------------------------------------
+# Check 5 — the repository's own .githooks/commit-msg.d/* checks.
+#
+# Every entry runs in name order from the repository root with the absolute
+# message path as $1, after the kit's checks. Because gh-issue-workflow.sh,
+# gh-triage.py and pre-push all send their text through this hook, the checks
+# also cover issue titles, bodies, comments and pushed commit messages. The
+# AWK_SKIP_ISSUE_REF=1 variable is set when the text is not a commit message.
+#
+# Fail closed: a non-zero exit refuses the message, and so does an entry that
+# cannot run (not executable, a broken symlink). A skipped identifier check would
+# let the identifier through. Directories and dotfiles are ignored. The folder is
+# looked up in the git top-level (where .agent-workflow.conf is read) and in the
+# repository that holds this hook, so a caller in another directory can't skip it.
+# The kit never writes into that folder.
+# --------------------------------------------------------------------------
+
+case "$message_file" in
+  /*) message_abs=$message_file ;;
+  *) message_abs="$(pwd)/$message_file" ;;
+esac
+
+ext_roots=""
+_ext_top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+_ext_own=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P || true)
+if [ -n "$_ext_top" ]; then
+  _ext_top=$(CDPATH= cd -- "$_ext_top" 2>/dev/null && pwd -P || printf '%s' "$_ext_top")
+  ext_roots=$_ext_top
+fi
+if [ -n "$_ext_own" ] && [ "$_ext_own" != "$_ext_top" ]; then
+  ext_roots="$ext_roots
+$_ext_own"
+fi
+
+while IFS= read -r ext_root; do
+  [ -n "$ext_root" ] || continue
+  ext_dir="$ext_root/.githooks/commit-msg.d"
+  [ -d "$ext_dir" ] || continue
+  for ext in "$ext_dir"/*; do
+    if [ ! -e "$ext" ] && [ ! -L "$ext" ]; then
+      continue
+    fi
+    ext_name=${ext#"$ext_root"/}
+    if [ -d "$ext" ]; then
+      continue
+    fi
+    if [ ! -f "$ext" ] || [ ! -x "$ext" ]; then
+      fail "$ext_name cannot run (not an executable file); make it executable or remove it"
+      continue
+    fi
+    # stdin is the root list below: a check that reads stdin must not eat it.
+    if ! (cd "$ext_root" && "$ext" "$message_abs" </dev/null); then
+      fail "$ext_name refused the message"
+    fi
+  done
+done <<EXT_ROOTS
+$ext_roots
+EXT_ROOTS
 
 exit "$FAILED"

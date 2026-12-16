@@ -42,6 +42,9 @@ This document captures the hard-won architectural, security, wire-protocol, UI/U
 - **One checker, two callers**: `scripts/check-repo-forbidden-names.sh` owns the forbidden-basename list and both `pre-commit.d/10-repo-hygiene` and `pre-push.d/10-repo-hygiene` pipe into it, so the commit-time and push-time policies cannot drift. Its `<prefix>` argument (`pre-commit` / `pre-push`) names the refusing gate.
 - **Test the extension through the real hook**: the fixture copies `pre-push.d/` plus the shared checker into the temp repo and runs `sh .githooks/pre-push` with a ref line, because asserting the extension script alone would not prove the kit invokes it or that the range expansion works.
 
+### 1.6 Agent-Workflow-Kit 1.15.0 Upgrade (Issue #43)
+- **A kit upgrade can trip the repo's own gates, not just the kit's**: from 1.12.3 the kit allows exactly `noreply@anthropic.com` (Claude Code's default `Co-Authored-By` address), and its `scripts/test-workflow.sh` fixtures embed it. This repo's stricter whole-tree email scan in `collector/tests/test_repo_hygiene.py` then failed `verify-all.sh` while `agent-workflow-migrate check` and `kit-rollout guard` both passed. The allowlist now has the same exact-match exception, and `test_email_allowlist_rejects_lookalike_domains` proves that `noreply@anthropic.com` passes and any other mailbox at that domain is still refused. Always run the full `./scripts/verify-all.sh` after an upgrade.
+
 ---
 
 ## 2. Cross-Boundary & Cryptography Lessons

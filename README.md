@@ -240,7 +240,7 @@ To verify the adaptive launcher icon in both modes on a local emulator, swipe up
 
 ### 5. GitHub Issue-First Workflow, Agent Attribution & 3-Gate `grok-4.7` Reviews (`scripts/gh-issue-workflow.sh` & `scripts/review-plan-and-code.sh`)
 
-All bugs and features follow the mandatory **GitHub Issue-First Workflow** (agent-workflow-kit 1.10.0, configured by `.agent-workflow.conf`; reference: [`docs/agent-workflow.md`](docs/agent-workflow.md)) where the issue is created first and all five stages (`[PLAN]`, `[IMPLEMENTATION]`, `[TESTING]`, `[REVIEW]`, `[LESSONS]`) are recorded as attributed comments on the issue. Stage 0 triage uses the global `issue-triage` skill with [`scripts/gh-triage.py`](scripts/gh-triage.py):
+All bugs and features follow the mandatory **GitHub Issue-First Workflow** (agent-workflow-kit 1.15.0, configured by `.agent-workflow.conf`; reference: [`docs/agent-workflow.md`](docs/agent-workflow.md)) where the issue is created first and all five stages (`[PLAN]`, `[IMPLEMENTATION]`, `[TESTING]`, `[REVIEW]`, `[LESSONS]`) are recorded as attributed comments on the issue. Stage 0 triage uses the global `issue-triage` skill with [`scripts/gh-triage.py`](scripts/gh-triage.py):
 
 ```bash
 # 1. Create a GitHub Issue first (scrubbed for secret/PII hygiene)

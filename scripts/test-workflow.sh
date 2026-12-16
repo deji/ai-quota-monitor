@@ -66,8 +66,10 @@ unset AQM_UI_EVIDENCE_ROOT AQM_UI_EVIDENCE_PLAN 2>/dev/null || true
 unset AWK_AGENT AWK_MODEL AWK_EFFORT AQM_AGENT AQM_MODEL AQM_EFFORT 2>/dev/null || true
 unset AWK_LESSONS_REQUIRED AQM_LESSONS_REQUIRED 2>/dev/null || true
 unset AWK_FORBID_COMMIT_HASHES AQM_FORBID_COMMIT_HASHES 2>/dev/null || true
+unset AWK_COORDINATOR_MODELS AQM_COORDINATOR_MODELS 2>/dev/null || true
 unset AWK_GH_COMMENT_STATE AWK_GH_ISSUE_LIST_JSON AWK_GH_LABEL_LIST_JSON 2>/dev/null || true
 unset AWK_GH_PR_LIST_JSON AWK_GH_FAIL_PR_LIST AWK_GH_FAIL_ISSUE_LIST 2>/dev/null || true
+unset AWK_GH_TIMELINE_TSV 2>/dev/null || true
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL 2>/dev/null || true
 
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-workflow-test.XXXXXX") || exit 1
@@ -157,6 +159,18 @@ fi
 case "$1 $2" in
   "api user")
     if [ -n "${AWK_GH_USER_TSV:-}" ]; then printf '%s\n' "$AWK_GH_USER_TSV"; fi
+    ;;
+  "api "*)
+    case "$*" in
+      *"/timeline"*)
+        if [ -n "${AWK_GH_TIMELINE_TSV:-}" ] && [ -f "${AWK_GH_TIMELINE_TSV:-}" ]; then
+          cat "$AWK_GH_TIMELINE_TSV"
+        fi
+        ;;
+    esac
+    ;;
+  "repo view")
+    printf '{"nameWithOwner":"example/repo"}\n'
     ;;
   "issue view")
     if [ -n "${AWK_GH_FAIL_ISSUE_VIEW:-}" ]; then
@@ -255,10 +269,10 @@ write_fixture_conf() {
   _conf_dir=$1
   _ui_regex=${2:-}
   if [ -n "$_ui_regex" ]; then
-    printf 'AWK_KIT_VERSION="1.10.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\n' \
+    printf 'AWK_KIT_VERSION="1.15.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" "$_ui_regex" > "$_conf_dir/.agent-workflow.conf"
   else
-    printf 'AWK_KIT_VERSION="1.10.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\n' \
+    printf 'AWK_KIT_VERSION="1.15.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" > "$_conf_dir/.agent-workflow.conf"
   fi
 }
@@ -588,6 +602,38 @@ expect_ok "commit-msg accepts a .invalid bot identity with a human Co-authored-b
   GIT_COMMITTER_NAME="Fixture Bot" GIT_COMMITTER_EMAIL="fixture@bots.invalid" \
   sh "$HOOK" "$repo_cm/msg.txt"
 
+# Claude Code's default co-author trailer names a shared no-reply mailbox, so it
+# is allowed (deji/agent-skills#68). It is an agent, so it never counts as the
+# human owner a bot commit must name. Only that exact address is allowed.
+write_msg 'feat: human change
+
+Refs #6
+
+Co-Authored-By: Claude Opus <noreply@anthropic.com>'
+expect_ok "commit-msg accepts Claude Code's noreply co-author trailer" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+write_msg 'feat: bot change
+
+Refs #6
+
+Co-Authored-By: Claude Opus <noreply@anthropic.com>'
+expect_fail "commit-msg does not accept the Claude trailer as the human owner of a bot commit" \
+  run_in "$repo_cm" env \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  GIT_COMMITTER_NAME="Fixture Bot" GIT_COMMITTER_EMAIL="fixture@bots.invalid" \
+  sh "$HOOK" "$repo_cm/msg.txt"
+write_msg 'feat: bot change
+
+Refs #6
+
+Co-authored-by: Fixture Owner <4242+deji@users.noreply.github.com>
+Co-Authored-By: Claude Opus <noreply@anthropic.com>'
+expect_ok "commit-msg accepts a bot commit naming the owner and Claude" \
+  run_in "$repo_cm" env \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  GIT_COMMITTER_NAME="Fixture Bot" GIT_COMMITTER_EMAIL="fixture@bots.invalid" \
+  sh "$HOOK" "$repo_cm/msg.txt"
+
 # Negative fixtures are assembled at run time: a public repository must never
 # contain a literal real email, non-synthetic UUID or API key, even inside a
 # test that exists to reject one.
@@ -618,6 +664,7 @@ scan_case "a Google OAuth token" "ya29.""abcdefghijklmnopqrstuvwx"
 scan_case "a macOS home path" "/Users/""fixture/notes.md"
 scan_case "a Linux home path" "/home/""fixture/notes.md"
 scan_case "a real email address" "someone@""realdomain.org"
+scan_case "another address at the Claude trailer's domain" "someone@""anthropic.com"
 scan_case "a non-synthetic UUID" "22222222-3333-""4444-5555-666666666666"
 
 write_msg 'feat: synthetic identifiers
@@ -920,6 +967,133 @@ fi
 
 expect_fail "gh-issue-workflow comment rejects a non-numeric issue number" \
   run_in "$repo_iw" "$ISSUE_WORKFLOW" comment "#6" plan "Bad number." --agent t3-code --model grok-4.7
+
+# --- repository-owned .githooks/commit-msg.d/ checks -----------------------
+#
+# commit-msg runs them after its own checks, and every outgoing issue text goes
+# through commit-msg, so one repo check covers commits, issues and comments.
+# The fixture identifier is assembled at run time.
+
+repo_ext=$(new_repo commit-msg-ext) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+ext_acct="ACCT-""123456"
+mkdir -p "$repo_ext/.githooks/commit-msg.d"
+cat > "$repo_ext/.githooks/commit-msg.d/10-forbid-acct" <<'EOF'
+#!/bin/sh
+printf '%s|%s\n' "$(pwd -P)" "$1" > "$(git rev-parse --show-toplevel)/.ext-args"
+if grep -Eq 'ACCT-[1-9][0-9]{5}' "$1"; then
+  echo "repo check: account number in the text" >&2
+  exit 1
+fi
+EOF
+chmod +x "$repo_ext/.githooks/commit-msg.d/10-forbid-acct"
+# A directory inside commit-msg.d is not a check and is ignored.
+mkdir -p "$repo_ext/.githooks/commit-msg.d/fixtures"
+repo_ext_real=$(CDPATH= cd -- "$repo_ext" && pwd -P)
+# gh-issue-workflow.sh works from its own repository, so the fixture carries
+# its own copy of the scripts and the hook, as an installed repository does.
+mkdir -p "$repo_ext/scripts"
+cp "$ISSUE_WORKFLOW" "$CHECK_TITLE" "$repo_ext/scripts/"
+cp "$HOOK" "$repo_ext/.githooks/commit-msg"
+EXT_WORKFLOW="$repo_ext/scripts/gh-issue-workflow.sh"
+
+printf 'feat: record the meter\n\nRefs #6\nAccount %s\n' "$ext_acct" > "$repo_ext/msg.txt"
+expect_fail "commit-msg runs a commit-msg.d check that refuses the message" \
+  run_in "$repo_ext" sh "$HOOK" msg.txt
+if grep -Fq 'commit-msg.d/10-forbid-acct refused the message' "$TMP_ROOT/last.err"; then
+  ok "the refusal names the commit-msg.d check"
+else
+  no "the refusal names the commit-msg.d check" "stderr: $(last_error)"
+fi
+ext_args=$(cat "$repo_ext/.ext-args" 2>/dev/null || true)
+if [ "${ext_args%%|*}" = "$repo_ext_real" ] && case "${ext_args#*|}" in /*/msg.txt) true ;; *) false ;; esac; then
+  ok "a commit-msg.d check runs from the repository root with an absolute message path"
+else
+  no "a commit-msg.d check runs from the repository root with an absolute message path" \
+    "args: $ext_args"
+fi
+
+printf 'feat: record the meter\n\nRefs #6\nAccount ACCT-000000\n' > "$repo_ext/msg.txt"
+expect_ok "commit-msg passes a message the commit-msg.d check allows" \
+  run_in "$repo_ext" sh "$HOOK" msg.txt
+
+stage_change "$repo_ext" ext-commit
+expect_fail "git commit is refused by a commit-msg.d check" \
+  run_in "$repo_ext" git commit -q -m "feat: record $ext_acct" -m "Refs #6"
+expect_ok "git commit passes when the commit-msg.d check allows the message" \
+  run_in "$repo_ext" git commit -q -m "feat: record the meter" -m "Refs #6"
+
+: > "$AWK_GH_LOG"
+expect_fail "gh-issue-workflow create is refused by a commit-msg.d check on the body" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" create "Record the meter" "Account $ext_acct."
+expect_fail "gh-issue-workflow create is refused by a commit-msg.d check on the title" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" create "Record $ext_acct" "Clean body."
+expect_fail "gh-issue-workflow create is refused by a commit-msg.d check on the labels" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" create "Record the meter" "Clean body." "$ext_acct"
+assert_log_lacks "a refused create never reaches gh" "issue create"
+
+: > "$AWK_GH_LOG"
+expect_fail "gh-issue-workflow comment is refused by a commit-msg.d check" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 review "Checked account $ext_acct." \
+  --agent t3-code --model grok-4.7 --effort high
+assert_log_lacks "a refused comment never reaches gh" "issue comment"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow create passes when the commit-msg.d check allows it" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" create "Record the meter" "Account ACCT-000000."
+assert_log_contains "an allowed create reaches gh" "issue create --title Record the meter"
+expect_ok "gh-issue-workflow comment passes when the commit-msg.d check allows it" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 review "Checked the synthetic account." \
+  --agent t3-code --model grok-4.7 --effort high
+assert_log_contains "an allowed comment reaches gh" "issue comment 6 --body"
+
+# Fail closed: an entry that cannot run refuses the text instead of being skipped.
+printf '#!/bin/sh\nexit 0\n' > "$repo_ext/.githooks/commit-msg.d/20-not-executable"
+: > "$AWK_GH_LOG"
+expect_fail "a non-executable commit-msg.d entry refuses the commit message" \
+  run_in "$repo_ext" sh "$HOOK" msg.txt
+expect_fail "a non-executable commit-msg.d entry refuses an issue comment" \
+  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 testing "Clean testing note." \
+  --agent t3-code --model grok-4.7 --effort high
+assert_log_lacks "a comment refused for a non-executable check never reaches gh" "issue comment"
+rm -f "$repo_ext/.githooks/commit-msg.d/20-not-executable"
+
+ln -s "$repo_ext/.githooks/commit-msg.d/missing-target" "$repo_ext/.githooks/commit-msg.d/30-broken-link"
+expect_fail "a broken symlink in commit-msg.d refuses the message" \
+  run_in "$repo_ext" sh "$HOOK" msg.txt
+rm -f "$repo_ext/.githooks/commit-msg.d/30-broken-link"
+
+printf '#!/bin/sh\nexit 3\n' > "$repo_ext/.githooks/commit-msg.d/40-always-fails"
+chmod +x "$repo_ext/.githooks/commit-msg.d/40-always-fails"
+expect_fail "a failing commit-msg.d check refuses an otherwise clean message" \
+  run_in "$repo_ext" sh "$HOOK" msg.txt
+rm -f "$repo_ext/.githooks/commit-msg.d/40-always-fails"
+
+expect_ok "commit-msg passes again once every commit-msg.d entry can run and allows it" \
+  run_in "$repo_ext" sh "$HOOK" msg.txt
+
+# A caller outside the repository still runs the checks of the repository that
+# holds the hook (gh-issue-workflow.sh calls its own repository's hook).
+printf 'Account %s\n' "$ext_acct" > "$TMP_ROOT/outside-msg.txt"
+mkdir -p "$TMP_ROOT/outside"
+expect_fail "commit-msg run from outside the repository still runs its commit-msg.d checks" \
+  run_in "$TMP_ROOT/outside" env AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 \
+  sh "$repo_ext/.githooks/commit-msg" "$TMP_ROOT/outside-msg.txt"
+
+# Run from inside another repository, both roots apply. A check in the first
+# root that reads stdin must not stop the second root's checks from running.
+repo_eat=$(new_repo commit-msg-eat-stdin) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+mkdir -p "$repo_eat/.githooks/commit-msg.d"
+printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' > "$repo_eat/.githooks/commit-msg.d/05-reads-stdin"
+chmod +x "$repo_eat/.githooks/commit-msg.d/05-reads-stdin"
+expect_fail "a commit-msg.d check that reads stdin cannot skip the other root's checks" \
+  run_in "$repo_eat" env AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 \
+  sh "$repo_ext/.githooks/commit-msg" "$TMP_ROOT/outside-msg.txt"
 
 # --- idempotent comment: never post the same stage body twice --------------
 
@@ -1584,6 +1758,32 @@ export AWK_GH_ISSUE_JSON
 expect_ok "gh-issue-workflow verify accepts a docs-only lesson that says why not further left" \
   run_in "$repo_lessons" "$ISSUE_WORKFLOW" verify 6
 
+write_lessons_issue "$TMP_ROOT/issue-lessons-memory-why.json" \
+  "- The owner prefers terse reviews. Encoded: memory — personal notes. why not further left: a note for me"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-lessons-memory-why.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify rejects a memory-only lesson even with a reason" \
+  run_in "$repo_lessons" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq 'only in private memory' "$TMP_ROOT/last.err"; then
+  ok "a memory-only lesson explains that private memory is invisible to other agents"
+else
+  no "a memory-only lesson explains that private memory is invisible to other agents" "stderr: $(last_error)"
+fi
+
+write_lessons_issue "$TMP_ROOT/issue-lessons-docs-memory-why.json" \
+  "- Release notes must name the migration. Encoded: docs, memory — docs/runbook.md. why not further left: no machine can judge a good note"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-lessons-docs-memory-why.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts a docs, memory lesson that says why not further left" \
+  run_in "$repo_lessons" "$ISSUE_WORKFLOW" verify 6
+
+write_lessons_issue "$TMP_ROOT/issue-lessons-skill-memory.json" \
+  "- Share the rule with every agent. Encoded: skill, memory — t3-cheap-workers/SKILL.md"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-lessons-skill-memory.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts a skill, memory lesson" \
+  run_in "$repo_lessons" "$ISSUE_WORKFLOW" verify 6
+
 # [LESSONS] is the last stage, so it may not precede [REVIEW].
 write_lessons_issue "$TMP_ROOT/issue-lessons-early.json" \
   "- Guard the order. Encoded: test — scripts/test-workflow.sh stage order" \
@@ -1621,6 +1821,201 @@ export AWK_GH_ISSUE_JSON
 expect_ok "gh-issue-workflow close closes a verified issue" \
   run_in "$repo_iw" "$ISSUE_WORKFLOW" close 6
 assert_log_contains "gh-issue-workflow close calls gh issue close" "issue close 6"
+
+# --- coordinator tripwire: a coordinator model delegates implementation ------
+#
+# A coordinator (COORDINATOR_MODELS, default claude-opus-* gemini-4-neon*)
+# plans, delegates and reviews. An [IMPLEMENTATION] stage it posts anyway must
+# carry a 'Coordinator-implemented: <reason>' line; --human is exempt, and an
+# empty COORDINATOR_MODELS disables the guard.
+
+repo_coord=$(new_repo coordinator-tripwire) || exit 1
+repo_coord_off=$(new_repo coordinator-tripwire-off) || exit 1
+# The opt-out is read from that repository's own config, so the script must
+# live there: REPO_ROOT is derived from the script's own path.
+cp -R "$REPO_ROOT/scripts" "$repo_coord_off/scripts"
+cp -R "$REPO_ROOT/.githooks" "$repo_coord_off/.githooks"
+printf 'COORDINATOR_MODELS=""\n' >> "$repo_coord_off/.agent-workflow.conf"
+COORD_OFF_WORKFLOW="$repo_coord_off/scripts/gh-issue-workflow.sh"
+
+unset AWK_GH_ISSUE_JSON
+
+: > "$AWK_GH_LOG"
+expect_fail "gh-issue-workflow comment refuses a coordinator implementation stage" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Changed the harness." \
+  --agent claude --model claude-opus-5-5 --effort high
+if grep -Fq 'Coordinator-implemented:' "$TMP_ROOT/last.err"; then
+  ok "the coordinator refusal names the required line"
+else
+  no "the coordinator refusal names the required line" "stderr: $(last_error)"
+fi
+if grep -Fq 't3-cheap-workers' "$TMP_ROOT/last.err"; then
+  ok "the coordinator refusal names the skill rule"
+else
+  no "the coordinator refusal names the skill rule" "stderr: $(last_error)"
+fi
+assert_log_lacks "the refused coordinator implementation never reaches gh" "issue comment"
+
+expect_ok "gh-issue-workflow comment accepts a coordinator stage with a reasoned exception" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Renamed one constant.
+Coordinator-implemented: trivial, 12 lines" --agent claude --model claude-opus-5-5 --effort high
+
+expect_fail "gh-issue-workflow comment rejects a 'Coordinator-implemented:' line with no reason" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Renamed one constant.
+Coordinator-implemented: " --agent claude --model claude-opus-5-5 --effort high
+
+expect_fail "gh-issue-workflow comment refuses a gemini-4-neon implementation stage" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Changed the harness." \
+  --agent antigravity --model gemini-4-neon-medium --effort medium
+
+expect_ok "gh-issue-workflow comment accepts two spaces after 'Coordinator-implemented:'" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Renamed one constant.
+Coordinator-implemented:  trivial, 12 lines" --agent claude --model claude-opus-5-5 --effort high
+
+expect_fail "gh-issue-workflow comment rejects 'Coordinator-implemented:' with nothing after it" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Renamed one constant.
+Coordinator-implemented:" --agent claude --model claude-opus-5-5 --effort high
+
+expect_ok "gh-issue-workflow comment accepts a cheap implementer without the line" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "Implemented by a worker." \
+  --agent opencode2 --model deepseek-v4.1-flash --effort high
+
+expect_ok "gh-issue-workflow comment still lets a coordinator post the plan stage" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ENABLED=false \
+  "$ISSUE_WORKFLOW" comment 6 plan "Plan by the coordinator." \
+  --agent claude --model claude-opus-5-5 --effort high
+
+expect_ok "an empty COORDINATOR_MODELS disables the comment tripwire" \
+  run_in "$repo_coord_off" "$COORD_OFF_WORKFLOW" comment 6 implementation \
+  "No tripwire in this repository." --agent claude --model claude-opus-5-5 --effort high
+
+# An explicit empty environment override disables the tripwire even though the
+# repository's own config lists coordinator models.
+expect_ok "an empty AWK_COORDINATOR_MODELS disables the comment tripwire" \
+  run_in "$repo_coord" env AWK_COORDINATOR_MODELS="" "$ISSUE_WORKFLOW" comment 6 implementation \
+  "No tripwire through the environment." --agent claude --model claude-opus-5-5 --effort high
+
+expect_ok "an empty AQM_COORDINATOR_MODELS disables the comment tripwire" \
+  run_in "$repo_coord" env AQM_COORDINATOR_MODELS="" "$ISSUE_WORKFLOW" comment 6 implementation \
+  "No tripwire through the legacy environment." --agent claude --model claude-opus-5-5 --effort high
+
+expect_ok "gh-issue-workflow comment exempts --human from the coordinator tripwire" \
+  run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "The human did this." --human
+
+# Write a five-stage issue whose [IMPLEMENTATION] comment is the given body and
+# contributor line, so verify's model parsing is exercised end to end.
+write_impl_issue() {
+  _ii_path=$1
+  _ii_body=$2
+  _ii_contributor=$3
+  python3 - "$_ii_path" "$_ii_body" "$_ii_contributor" <<'PY'
+import json
+import sys
+
+path, impl_body, contributor = sys.argv[1], sys.argv[2], sys.argv[3]
+stages = [
+    ("2026-01-01T10:00:00Z", "PLAN", "_Contributor: human_", "plan"),
+    ("2026-01-01T11:00:00Z", "IMPLEMENTATION", contributor, impl_body),
+    ("2026-01-01T12:00:00Z", "TESTING", "_Contributor: human_", "test"),
+    ("2026-01-01T13:00:00Z", "REVIEW", "_Contributor: human_", "review"),
+    (
+        "2026-01-01T14:00:00Z",
+        "LESSONS",
+        "_Contributor: human_",
+        "- Guard the tripwire. Encoded: test — scripts/test-workflow.sh coordinator cases",
+    ),
+]
+data = {"number": 6, "title": "[t3-code] Add the issue workflow", "state": "OPEN", "comments": []}
+for when, stage, contributor_line, body in stages:
+    data["comments"].append(
+        {"createdAt": when, "body": "## [%s]\n\n%s\n\n%s" % (stage, contributor_line, body)}
+    )
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle)
+PY
+}
+
+coord_contributor='_Contributor: `claude` (`claude-opus-5-5`, effort: `high`)_'
+write_impl_issue "$TMP_ROOT/issue-coordinator-impl.json" "Changed the harness." "$coord_contributor"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-impl.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify rejects a coordinator [IMPLEMENTATION] from the contributor line" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq 'claude-opus-5-5' "$TMP_ROOT/last.err"; then
+  ok "the verify refusal names the coordinator model"
+else
+  no "the verify refusal names the coordinator model" "stderr: $(last_error)"
+fi
+
+write_impl_issue "$TMP_ROOT/issue-coordinator-reason.json" \
+  "Renamed one constant.
+Coordinator-implemented: trivial, 12 lines" "$coord_contributor"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-reason.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts a coordinator stage with a reasoned exception" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_impl_issue "$TMP_ROOT/issue-cheap-impl.json" "Implemented by a worker." \
+  '_Contributor: `opencode2` (`deepseek-v4.1-flash`, effort: `high`)_'
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-cheap-impl.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts a cheap implementer without the line" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-impl.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "an empty COORDINATOR_MODELS disables the verify tripwire" \
+  run_in "$repo_coord_off" env AWK_UI_EVIDENCE_ROOT="$repo_coord_off" \
+  bash "$COORD_OFF_WORKFLOW" verify 6
+
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-impl.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "an empty AWK_COORDINATOR_MODELS disables the verify tripwire" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" AWK_COORDINATOR_MODELS="" \
+  "$ISSUE_WORKFLOW" verify 6
+
+write_impl_issue "$TMP_ROOT/issue-coordinator-two-spaces.json" \
+  "Renamed one constant.
+Coordinator-implemented:  trivial, 12 lines" "$coord_contributor"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-two-spaces.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts two spaces after 'Coordinator-implemented:'" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_impl_issue "$TMP_ROOT/issue-coordinator-no-reason.json" \
+  "Renamed one constant.
+Coordinator-implemented:" "$coord_contributor"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-no-reason.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify rejects 'Coordinator-implemented:' with nothing after it" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+# A hand-written contributor line may skip the backticks or vary the model's
+# case; verify folds both before matching.
+write_impl_issue "$TMP_ROOT/issue-coordinator-bare-contributor.json" "Changed the harness." \
+  '_Contributor: claude (claude-opus-5-5)_'
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-bare-contributor.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify reads an unbackticked model from the contributor line" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_impl_issue "$TMP_ROOT/issue-coordinator-uppercase.json" "Changed the harness." \
+  '_Contributor: `claude` (`Claude-Opus-5-5`, effort: `high`)_'
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-coordinator-uppercase.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify matches a coordinator model case-insensitively" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq 'Claude-Opus-5-5' "$TMP_ROOT/last.err"; then
+  ok "the case-insensitive refusal names the contributor's model as written"
+else
+  no "the case-insensitive refusal names the contributor's model as written" "stderr: $(last_error)"
+fi
+
+write_impl_issue "$TMP_ROOT/issue-human-impl.json" "The human did this." "_Contributor: human_"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-human-impl.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify exempts a human [IMPLEMENTATION]" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
 
 printf '\n== scripts/gh-triage.py ==\n'
 
@@ -1710,6 +2105,27 @@ issues = [
         "labels": [{"name": "priority"}],
         "comments": [],
     },
+    {
+        "number": 17,
+        "title": "Recurring pattern record",
+        "state": "OPEN",
+        "createdAt": ts(200),
+        "url": "https://github.invalid/example/repo/issues/17",
+        "labels": [{"name": "pattern"}],
+        "comments": [],
+    },
+    {
+        "number": 18,
+        "title": "Parked with owner reply",
+        "state": "OPEN",
+        "createdAt": ts(190),
+        "url": "https://github.invalid/example/repo/issues/18",
+        "labels": [{"name": "parked"}, {"name": "needs-info"}],
+        "comments": [
+            {"createdAt": ts(50), "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"},
+            {"createdAt": ts(30), "body": "Owner reply after needs-info."},
+        ],
+    },
 ]
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(issues, handle)
@@ -1725,6 +2141,8 @@ expect_ok "gh-triage queue prints eligible issues with priority first" \
 assert_log_lacks "gh-triage queue does not recreate existing priority label" "label create priority"
 assert_log_lacks "gh-triage queue does not recreate existing triaging label" "label create triaging"
 assert_log_contains "gh-triage queue creates missing needs-info label" "label create needs-info"
+assert_log_contains "gh-triage queue creates missing parked label" "label create parked"
+assert_log_contains "gh-triage queue creates missing pattern label" "label create pattern"
 assert_log_contains "gh-triage queue creates missing duplicate label" "label create duplicate"
 
 queue_numbers=$(python3 -c 'import json,sys; print(",".join(str(r["number"]) for r in json.load(open(sys.argv[1]))))' "$TMP_ROOT/last.out")
@@ -1735,7 +2153,126 @@ else
 fi
 unset AWK_GH_ISSUE_LIST_JSON AWK_GH_LABEL_LIST_JSON
 
-python3 - "$TMP_ROOT/triage-ineligible.json" "$TMP_ROOT/triage-answered.json" "$TMP_ROOT/triage-claimed.json" <<'PY'
+python3 - "$TMP_ROOT/triage-parked-list.json" "$TMP_ROOT/triage-parked-timeline.tsv" <<'PY'
+import datetime
+import json
+import sys
+
+now = datetime.datetime.now(datetime.timezone.utc)
+def ts(days_ago: int) -> str:
+    return (now - datetime.timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+issues = [
+    {
+        "number": 30,
+        "title": "synthetic parked one",
+        "state": "OPEN",
+        "url": "https://github.invalid/example/repo/issues/30",
+        "labels": [{"name": "parked"}],
+        "comments": [
+            {"createdAt": ts(5), "body": "Reparked after a release.\n\nUnpark when: synthetic newer condition\n"},
+            {"createdAt": ts(60), "body": "Parked at first.\n\nUnpark when: synthetic older condition"},
+        ],
+    },
+    {
+        "number": 31,
+        "title": "synthetic parked two",
+        "state": "OPEN",
+        "url": "https://github.invalid/example/repo/issues/31",
+        "labels": [{"name": "parked"}],
+        "comments": [{"createdAt": ts(10), "body": "No condition recorded here."}],
+    },
+    {
+        "number": 32,
+        "title": "synthetic not parked",
+        "state": "OPEN",
+        "url": "https://github.invalid/example/repo/issues/32",
+        "labels": [{"name": "bug"}],
+        "comments": [],
+    },
+]
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(issues, handle)
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(f"parked\t{ts(400)}\n")
+    handle.write(f"parked\t{ts(40)}\n")
+    handle.write(f"bug\t{ts(1)}\n")
+PY
+
+export AWK_GH_TIMELINE_TSV="$TMP_ROOT/triage-parked-timeline.tsv"
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/triage-parked-list.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage parked lists open parked issues with days parked" \
+  run_in "$repo_triage" "$TRIAGE" parked
+assert_out_contains "gh-triage parked uses the newest parked event" "example/repo#30  parked 40d"
+assert_out_contains "gh-triage parked takes the newest Unpark when condition" "Unpark when: synthetic newer condition"
+assert_out_contains "gh-triage parked marks an issue with no condition" "no unpark condition"
+if grep -Fq "example/repo#32" "$TMP_ROOT/last.out"; then
+  no "gh-triage parked excludes issues without the parked label" "stdout lists example/repo#32"
+else
+  ok "gh-triage parked excludes issues without the parked label"
+fi
+assert_log_lacks "gh-triage parked does not create labels" "label create"
+assert_log_lacks "gh-triage parked does not edit issues" "issue edit"
+assert_log_lacks "gh-triage parked does not post comments" "issue comment"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage parked --json prints one object per parked issue" \
+  run_in "$repo_triage" "$TRIAGE" parked --json
+if python3 - "$TMP_ROOT/last.out" <<'PY'
+import json
+import sys
+
+rows = json.load(open(sys.argv[1]))
+by_number = {row["number"]: row for row in rows}
+assert len(rows) == 2, rows
+assert all(row["repo"] == "example/repo" for row in rows), rows
+assert by_number[30]["days_parked"] == 40, by_number[30]
+assert by_number[30]["unpark_when"] == "Unpark when: synthetic newer condition", by_number[30]
+assert by_number[31]["days_parked"] == 40, by_number[31]
+assert by_number[31]["unpark_when"] is None, by_number[31]
+PY
+then
+  ok "gh-triage parked --json reports days parked and a null condition"
+else
+  no "gh-triage parked --json reports days parked and a null condition" "$(head -c 300 "$TMP_ROOT/last.out")"
+fi
+
+mkdir -p "$TMP_ROOT/parked-rollout"
+cat > "$TMP_ROOT/parked-rollout/repos.txt" <<'EOF'
+# synthetic rollout list
+example/kept main
+example/excluded main deploy-doc=docs/deploy.md
+EOF
+cat > "$TMP_ROOT/parked-rollout/excluded-repos" <<'EOF'
+# parked repositories
+example/excluded
+EOF
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage parked reads --repos-file and skips excluded-repos" \
+  run_in "$repo_triage" "$TRIAGE" parked --repos-file "$TMP_ROOT/parked-rollout/repos.txt"
+assert_log_contains "gh-triage parked queries the kept repo" "issue list -R example/kept"
+assert_log_lacks "gh-triage parked skips the excluded repo" "example/excluded"
+
+expect_exit 1 "gh-triage parked fails when --repos-file is missing" \
+  run_in "$repo_triage" "$TRIAGE" parked --repos-file "$TMP_ROOT/parked-missing-repos"
+if grep -Fq "[FAIL]" "$TMP_ROOT/last.err"; then
+  ok "gh-triage parked reports a missing repos file as [FAIL]"
+else
+  no "gh-triage parked reports a missing repos file as [FAIL]" "$(head -c 200 "$TMP_ROOT/last.err")"
+fi
+
+: > "$AWK_GH_LOG"
+expect_exit 1 "gh-triage parked exits 1 when one repo fails" \
+  run_in "$repo_triage" env AWK_GH_FAIL_ISSUE_LIST=1 "$TRIAGE" parked
+if grep -Fq "[FAIL] example/repo:" "$TMP_ROOT/last.err"; then
+  ok "gh-triage parked names the failing repo"
+else
+  no "gh-triage parked names the failing repo" "$(head -c 200 "$TMP_ROOT/last.err")"
+fi
+unset AWK_GH_TIMELINE_TSV AWK_GH_ISSUE_LIST_JSON
+
+python3 - "$TMP_ROOT/triage-ineligible.json" "$TMP_ROOT/triage-answered.json" "$TMP_ROOT/triage-claimed.json" "$TMP_ROOT/triage-parked.json" <<'PY'
 import datetime
 import json
 import sys
@@ -1784,6 +2321,21 @@ with open(sys.argv[3], "w", encoding="utf-8") as handle:
         },
         handle,
     )
+with open(sys.argv[4], "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "number": 18,
+            "title": "Parked with owner reply",
+            "state": "OPEN",
+            "createdAt": ts,
+            "labels": [{"name": "parked"}, {"name": "needs-info"}],
+            "comments": [
+                {"createdAt": ts, "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"},
+                {"createdAt": ts, "body": "Owner reply."},
+            ],
+        },
+        handle,
+    )
 PY
 
 export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-ineligible.json"
@@ -1791,6 +2343,12 @@ export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-ineligible.json"
 expect_exit 2 "gh-triage claim exits 2 on an ineligible issue" \
   run_in "$repo_triage" "$TRIAGE" claim 13
 assert_log_lacks "gh-triage claim leaves an ineligible issue unchanged" "issue edit"
+
+export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-parked.json"
+: > "$AWK_GH_LOG"
+expect_exit 2 "gh-triage claim exits 2 on a parked issue" \
+  run_in "$repo_triage" "$TRIAGE" claim 18
+assert_log_lacks "gh-triage claim leaves a parked issue unchanged" "issue edit"
 
 export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-answered.json"
 : > "$AWK_GH_LOG"
@@ -1813,12 +2371,40 @@ expect_fail "gh-triage finish ready rejects a plan missing required sections" \
   --body-file "$TMP_ROOT/plan-missing.md" --agent t3-code --model gemini-4-neon --effort high
 assert_log_lacks "gh-triage finish ready does not post an incomplete plan" "issue comment"
 
+cat > "$TMP_ROOT/plan-no-prior-art.md" <<'MD'
+### Goal & fit
+Fix the issue cleanly within the kit architecture.
+
+### Related issues
+none
+
+### Files
+- scripts/gh-triage.py
+
+### Steps
+1. Work on a branch and edit scripts/gh-triage.py.
+
+### Verification
+./scripts/test-workflow.sh
+
+### Shift-left guardrail
+Add an offline test case in scripts/test-workflow.sh.
+MD
+: > "$AWK_GH_LOG"
+expect_fail "gh-triage finish ready rejects a plan missing ### Prior art" \
+  run_in "$repo_triage" "$TRIAGE" finish ready 14 \
+  --body-file "$TMP_ROOT/plan-no-prior-art.md" --agent t3-code --model gemini-4-neon --effort high
+assert_log_lacks "gh-triage finish ready does not post a plan missing ### Prior art" "issue comment"
+
 cat > "$TMP_ROOT/plan-good.md" <<'MD'
 ### Goal & fit
 Fix the issue cleanly within the kit architecture.
 
 ### Related issues
 none
+
+### Prior art
+none found
 
 ### Files
 - scripts/gh-triage.py

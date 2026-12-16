@@ -32,6 +32,8 @@ TRIAGE_LABELS: tuple[tuple[str, str, str], ...] = (
     ("needs-info", "d876e3", "Waiting on owner clarification"),
     ("rfc", "cfd3d7", "Design decision needed from owner"),
     ("priority", "b60205", "Prioritised in the triage queue"),
+    ("parked", "c5def5", "Parked by the owner; triage skips it"),
+    ("pattern", "5319e7", "Recurring problem record; triage skips it"),
     ("duplicate", "cfd3d7", "Duplicate of an existing issue"),
     ("wontfix", "ffffff", "Closed as not planned"),
 )
@@ -39,6 +41,7 @@ TRIAGE_LABELS: tuple[tuple[str, str, str], ...] = (
 PLAN_SECTIONS: tuple[str, ...] = (
     "goal & fit",
     "related issues",
+    "prior art",
     "files",
     "steps",
     "verification",
@@ -132,6 +135,36 @@ def label_names(issue: dict) -> set[str]:
     return names
 
 
+def unpark_line(body: str) -> str | None:
+    """Return the last line starting with 'Unpark when:', stripped."""
+    found: str | None = None
+    for line in normalise_text(body).splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("Unpark when:"):
+            found = stripped.strip()
+    return found
+
+
+def unpark_condition(issue: dict) -> str | None:
+    """Return the condition from the newest comment that states one."""
+    candidates: list[dict] = []
+    for comment in issue.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        if unpark_line(str(comment.get("body") or "")) is not None:
+            candidates.append(comment)
+    if not candidates:
+        return None
+    best = candidates[-1]
+    best_ts: float | None = None
+    for comment in candidates:
+        ts = parse_time(comment.get("createdAt"))
+        if ts is not None and (best_ts is None or ts >= best_ts):
+            best_ts = ts
+            best = comment
+    return unpark_line(str(best.get("body") or ""))
+
+
 def normalise_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").rstrip()
 
@@ -182,7 +215,7 @@ def in_triage_queue(
     if (now_ts - created_ts) < (min_age_minutes * 60):
         return False
     names = label_names(issue)
-    if "triaging" in names:
+    if "triaging" in names or "pattern" in names or "parked" in names:
         return False
     if has_plan_comment(issue):
         return False
@@ -239,6 +272,22 @@ def _run(args: list[str], *, env: dict[str, str] | None = None) -> subprocess.Co
         capture_output=True,
         text=True,
     )
+
+
+class GhError(Exception):
+    """A recoverable gh failure for commands that keep going."""
+
+
+def _gh_json_result(args: list[str]) -> object:
+    """Like _gh_json, but raises GhError instead of exiting."""
+    result = _run(["gh", *args])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise GhError(detail or f"gh {' '.join(args[:2])} exited {result.returncode}")
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise GhError(f"invalid JSON from gh: {exc}") from exc
 
 
 def _gh_json(args: list[str]) -> object:
@@ -637,6 +686,136 @@ def cmd_release(number: int) -> int:
     return 0
 
 
+def read_repo_list(path: Path) -> list[str]:
+    """Read the first field of each non-blank, non-comment line."""
+    repos: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if fields:
+            repos.append(fields[0])
+    return repos
+
+
+def resolve_repos(repos_file: Path | None) -> list[str]:
+    """Return the repositories to inspect, minus any excluded-repos entries."""
+    if repos_file is None:
+        payload = _gh_json_result(["repo", "view", "--json", "nameWithOwner"])
+        if not isinstance(payload, dict):
+            raise GhError("gh repo view did not return an object")
+        repo = str(payload.get("nameWithOwner") or "").strip()
+        if not repo:
+            raise GhError("gh repo view did not return nameWithOwner")
+        return [repo]
+    if not repos_file.is_file():
+        raise FileNotFoundError(f"repos file not found: {repos_file}")
+    repos = read_repo_list(repos_file)
+    excluded_path = repos_file.parent / "excluded-repos"
+    excluded: set[str] = set()
+    if excluded_path.is_file():
+        excluded = {repo.lower() for repo in read_repo_list(excluded_path)}
+    return [repo for repo in repos if repo.lower() not in excluded]
+
+
+def parked_since(repo: str, number: int) -> float | None:
+    """Return the newest timestamp at which the parked label was added."""
+    result = _run(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            f"repos/{repo}/issues/{number}/timeline",
+            "--jq",
+            '.[] | select(.event == "labeled") | [.label.name, .created_at] | @tsv',
+        ]
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise GhError(detail or f"gh api timeline exited {result.returncode}")
+    newest: float | None = None
+    for line in result.stdout.splitlines():
+        name, _, stamp = line.partition("\t")
+        if name.strip().lower() != "parked":
+            continue
+        ts = parse_time(stamp)
+        if ts is not None and (newest is None or ts > newest):
+            newest = ts
+    return newest
+
+
+def cmd_parked(repos_file: Path | None, as_json: bool) -> int:
+    try:
+        repos = resolve_repos(repos_file)
+    except (OSError, GhError) as exc:
+        sys.stderr.write(f"[FAIL] {exc}\n")
+        return 1
+
+    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    rows: list[dict] = []
+    failed = False
+    for repo in repos:
+        try:
+            payload = _gh_json_result(
+                [
+                    "issue",
+                    "list",
+                    "-R",
+                    repo,
+                    "--state",
+                    "open",
+                    "--label",
+                    "parked",
+                    "--limit",
+                    "100",
+                    "--json",
+                    "number,title,url,labels,comments",
+                ]
+            )
+            if not isinstance(payload, list):
+                raise GhError("gh issue list did not return a list")
+            repo_rows: list[dict] = []
+            for issue in payload:
+                if not isinstance(issue, dict) or "parked" not in label_names(issue):
+                    continue
+                try:
+                    number = int(issue.get("number") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if number <= 0:
+                    continue
+                since = parked_since(repo, number)
+                days = None if since is None else int((now_ts - since) // 86400)
+                repo_rows.append(
+                    {
+                        "repo": repo,
+                        "number": number,
+                        "title": issue.get("title") or "",
+                        "url": issue.get("url") or "",
+                        "days_parked": days,
+                        "unpark_when": unpark_condition(issue),
+                    }
+                )
+            repo_rows.sort(key=lambda row: row["number"])
+            rows.extend(repo_rows)
+        except GhError as exc:
+            sys.stderr.write(f"[FAIL] {repo}: {exc}\n")
+            failed = True
+
+    if as_json:
+        json.dump(rows, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for row in rows:
+            days = "?" if row["days_parked"] is None else str(row["days_parked"])
+            condition = row["unpark_when"] or "no unpark condition"
+            sys.stdout.write(f"{row['repo']}#{row['number']}  parked {days}d  {row['title']}\n")
+            sys.stdout.write(f"    {condition}\n")
+        sys.stderr.write(f"[OK] parked {len(rows)}\n")
+    return 1 if failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = UsageArgumentParser(description="Scheduled issue triage helpers")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -669,6 +848,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     release = sub.add_parser("release", help="Remove triaging when no plan exists yet")
     release.add_argument("number", type=int)
+
+    parked = sub.add_parser(
+        "parked",
+        help="List open parked issues with days parked and the Unpark when: condition (read-only)",
+    )
+    parked.add_argument("--repos-file", type=Path, default=None)
+    parked.add_argument("--json", dest="as_json", action="store_true")
     return parser
 
 
@@ -687,6 +873,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_finish(ns.number, ns.kind, body_file, ns)
     if ns.command == "release":
         return cmd_release(ns.number)
+    if ns.command == "parked":
+        return cmd_parked(ns.repos_file, ns.as_json)
     return 1
 
 
