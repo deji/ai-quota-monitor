@@ -77,6 +77,17 @@ change and deploys in the same turn:
   6-digit Wireless Debugging pairing code. If the phone does not answer at all
   (`arp -n` shows `(incomplete)`), ask the owner to wake it. Never substitute
   the emulator for the real device.
+- When asking for pairing details, ask for the phone's Wi-Fi IP and the port
+  shown inside the "Pair device with pairing code" dialog. That is not the
+  Tailscale `100.x` IP and not the main Wireless debugging connect port. Codes
+  are single-use: try `adb pair` once per code and ask for a fresh one after
+  any failure.
+- `No route to host` in the adb log while `arp -n` resolves the phone means a
+  macOS Local Network block, not an expired pairing. `--wireless` restarts the
+  adb server once for this (#46). If it still fails, the T3 server must be
+  running as its launchd service (a separately started `t3 serve` lacks the
+  permission), and the owner enables the entries under System Settings →
+  Privacy & Security → Local Network.
 
 ## Local traps
 
