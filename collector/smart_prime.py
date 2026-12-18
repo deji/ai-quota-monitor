@@ -78,6 +78,7 @@ def evaluate_smart_prime(
     grok_bin: Optional[str] = None,
     last_primed_at: Optional[str] = None,
     tz: Optional[datetime.tzinfo] = None,
+    timeout: float = 120,
 ) -> Dict[str, Any]:
     """Evaluate Grok token expiry and conditionally execute priming pulse.
     
@@ -133,7 +134,7 @@ def evaluate_smart_prime(
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=timeout,
                 )
                 if proc.returncode == 0:
                     primed = True
