@@ -140,7 +140,17 @@ def _cached_snapshot(*, agy_buckets=None, grok_buckets=None, claude_checked_at=N
     }
 
 
-def _cached_bucket(bucket_id, remaining=77.0, used=23.0):
+def _cached_bucket(
+    bucket_id,
+    remaining=77.0,
+    used=23.0,
+    *,
+    elapsed=42.0,
+    pace_delta=19.5,
+    burn_rate=10.0,
+    projected_remaining=5.0,
+    status="critical",
+):
     return {
         "id": bucket_id,
         "group": "Gemini Models",
@@ -150,6 +160,11 @@ def _cached_bucket(bucket_id, remaining=77.0, used=23.0):
         "remainingPercent": remaining,
         "usedPercent": used,
         "resetsAt": "2026-11-01T20:18:55Z",
+        "elapsedPercent": elapsed,
+        "paceDeltaPercent": pace_delta,
+        "burnRatePerHour": burn_rate,
+        "projectedRemainingAtReset": projected_remaining,
+        "status": status,
     }
 
 
@@ -201,8 +216,15 @@ class TestManualRefreshTimeoutFallback(unittest.TestCase):
             done.set()
             return FIXTURE_AGY, None
 
-        cached = _cached_snapshot(agy_buckets=[_cached_bucket("gemini-5h")])
+        cached_bucket = _cached_bucket("gemini-5h")
+        cached = _cached_snapshot(agy_buckets=[cached_bucket])
         storage = QuotaStorage(db_path=":memory:")
+        # Seed a prior reading >5m earlier with the same usedPercent; re-normalizing
+        # would compute delta_used=0 -> burnRatePerHour=0.0 and rewrite status.
+        prior_ts = (
+            datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        storage.record_readings([cached_bucket], captured_at=prior_ts)
 
         try:
             with patch(
@@ -232,7 +254,13 @@ class TestManualRefreshTimeoutFallback(unittest.TestCase):
             providers = {p["id"]: p for p in snapshot["providers"]}
             self.assertEqual(providers["agy"]["status"], "stale")
             self.assertEqual([b["id"] for b in providers["agy"]["buckets"]], ["gemini-5h"])
-            self.assertEqual(providers["agy"]["buckets"][0]["remainingPercent"], 77.0)
+            stale_bucket = providers["agy"]["buckets"][0]
+            self.assertEqual(stale_bucket["remainingPercent"], 77.0)
+            self.assertEqual(stale_bucket["burnRatePerHour"], 10.0)
+            self.assertEqual(stale_bucket["projectedRemainingAtReset"], 5.0)
+            self.assertEqual(stale_bucket["paceDeltaPercent"], 19.5)
+            self.assertEqual(stale_bucket["elapsedPercent"], 42.0)
+            self.assertEqual(stale_bucket["status"], "critical")
 
             self.assertEqual(providers["opencode_go"]["status"], "ok")
             self.assertTrue(providers["opencode_go"]["buckets"])
@@ -248,7 +276,7 @@ class TestManualRefreshTimeoutFallback(unittest.TestCase):
                 oc_count = conn.execute(
                     "SELECT COUNT(*) FROM readings WHERE bucket_id LIKE 'opencode-%'"
                 ).fetchone()[0]
-            self.assertEqual(agy_count, 0, "stale fallback bucket must not be recorded to storage")
+            self.assertEqual(agy_count, 1, "stale fallback bucket must not append duplicate readings")
             self.assertGreater(oc_count, 0)
         finally:
             release.set()
@@ -550,7 +578,7 @@ class TestProviderTimeoutClassification(unittest.TestCase):
 
     def test_agy_print_timeout_tracks_bounded_budget(self):
         provider = AgyProvider(bin_path=sys.executable)
-        fake_proc = MagicMock(returncode=0, stdout="{}")
+        fake_proc = MagicMock(returncode=0, stdout="{}", stderr="")
         cases = [(0.2, "1s"), (5.0, "5s"), (20.0, "20s"), (60.0, "20s")]
         with patch("collector.providers.subprocess.run", return_value=fake_proc) as run:
             for timeout, expected in cases:
@@ -558,6 +586,25 @@ class TestProviderTimeoutClassification(unittest.TestCase):
                 cmd = run.call_args.args[0]
                 self.assertEqual(cmd[-2:], ["--print-timeout", expected])
                 self.assertEqual(run.call_args.kwargs.get("timeout"), timeout)
+
+    def test_agy_internal_print_timeout_exit_maps_to_agy_timed_out_without_leaking_stderr(self):
+        provider = AgyProvider(bin_path=sys.executable)
+        timed_out_proc = MagicMock(
+            returncode=1,
+            stdout="",
+            stderr="Error: print request timed out after 5s (SENSITIVE_DETAIL)",
+        )
+        with patch("collector.providers.subprocess.run", return_value=timed_out_proc):
+            data, err = provider.collect(timeout=5.0)
+        self.assertIsNone(data)
+        self.assertEqual(err, "agy timed out")
+        self.assertNotIn("SENSITIVE_DETAIL", err)
+
+        other_err_proc = MagicMock(returncode=2, stdout="", stderr="invalid flag")
+        with patch("collector.providers.subprocess.run", return_value=other_err_proc):
+            data, err = provider.collect(timeout=5.0)
+        self.assertIsNone(data)
+        self.assertEqual(err, "agy returned exit code 2")
 
     def test_smart_prime_passes_timeout_to_subprocess_with_120_default(self):
         auth = {"expires_at": "2026-01-01T00:05:00Z"}
@@ -794,6 +841,48 @@ class TestHTTPManualRefreshAsyncPublish(unittest.TestCase):
                 self.assertEqual(server._state.cached_snapshot, manual_snapshot)
         finally:
             background_release.set()
+
+    def test_relay_publish_coalesces_and_enforces_monotonic_ordering(self):
+        server = self.start_server()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_done = threading.Event()
+        published_timestamps = []
+
+        def fake_publish(envelope, gist_id=None):
+            captured_at = envelope.get("capturedAt")
+            published_timestamps.append(captured_at)
+            if captured_at == "2026-01-01T00:00:01Z":
+                first_entered.set()
+                release_first.wait(timeout=2.0)
+            elif captured_at == "2026-01-01T00:00:03Z":
+                second_done.set()
+            return {"ok": True}
+
+        snap1 = {"schemaVersion": 1, "capturedAt": "2026-01-01T00:00:01Z", "providers": []}
+        snap2 = {"schemaVersion": 1, "capturedAt": "2026-01-01T00:00:02Z", "providers": []}
+        snap3 = {"schemaVersion": 1, "capturedAt": "2026-01-01T00:00:03Z", "providers": []}
+        stale_snap = {"schemaVersion": 1, "capturedAt": "2026-01-01T00:00:00Z", "providers": []}
+
+        try:
+            with patch("collector.server.publish_to_gist", side_effect=fake_publish):
+                server._state.schedule_relay_publish(snap1, sequence=1)
+                self.assertTrue(first_entered.wait(1.0), "first publish did not start")
+                # While #1 is in flight, queue #2 then #3 (coalescing #2 away), then an older #2.
+                server._state.schedule_relay_publish(snap2, sequence=2)
+                server._state.schedule_relay_publish(snap3, sequence=3)
+                server._state.schedule_relay_publish(stale_snap, sequence=2)
+                release_first.set()
+                self.assertTrue(second_done.wait(1.0), "newest coalesced snapshot did not publish")
+                # Give worker a brief moment to settle; stale_snap must never publish after snap3.
+                time.sleep(0.05)
+
+            self.assertEqual(
+                published_timestamps,
+                ["2026-01-01T00:00:01Z", "2026-01-01T00:00:03Z"],
+            )
+        finally:
+            release_first.set()
 
 
 if __name__ == "__main__":
