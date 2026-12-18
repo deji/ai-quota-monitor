@@ -184,12 +184,6 @@ except OSError as exc:
 PY
 }
 
-tcp_reachable() {
-  local rc=0
-  probe_tcp_status "${1:-}" || rc=$?
-  [[ "$rc" -eq 0 ]]
-}
-
 # Whether the ARP table resolves <ip> to a MAC address (the host is on the LAN, so
 # EHOSTUNREACH/No route to host can indicate a macOS Local Network permission block).
 # Overridable via AQM_ARP_PROBE for hermetic tests; pure-bash matching (no pipelines).
@@ -347,7 +341,7 @@ for inst in instances:
     sys.exit(0)
 PY
 )"
-  local log before appended last_ep="" no_route_ep="" ep ep_before ep_appended
+  local log before appended last_ep="" no_route_ep="" tls_expired_ep="" ep ep_before ep_appended
   local probe_rc diag_ep diag_ip
   log="$(adb_server_log)"
   before="$(adb_log_line_count "$log")"
@@ -361,6 +355,9 @@ PY
       if [[ "$ep_appended" == *"No route to host"* ]]; then
         no_route_ep="$ep"
       fi
+      if [[ "$ep_appended" == *"SSLV3_ALERT_CERTIFICATE_UNKNOWN"* ]]; then
+        tls_expired_ep="$ep"
+      fi
       if phone_attached; then
         break
       fi
@@ -368,7 +365,10 @@ PY
   fi
   if ! phone_attached; then
     appended="$(adb_log_appended_since "$log" "$before")"
-    if [[ "$appended" == *"No route to host"* ]]; then
+    if [[ -n "$tls_expired_ep" ]]; then
+      # Another candidate (e.g. Tailscale) reached the phone and reported an expired pairing.
+      warn_if_wireless_tls_pairing_expired "$tls_expired_ep" "$appended"
+    elif [[ "$appended" == *"No route to host"* ]]; then
       diag_ep="${no_route_ep:-$last_ep}"
       diag_ip="${diag_ep%:*}"
       probe_rc=0

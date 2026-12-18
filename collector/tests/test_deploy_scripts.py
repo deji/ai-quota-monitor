@@ -40,7 +40,9 @@ case "$1" in
       printf '%s\\tdevice\\n' "${STUB_CONNECTED_SERIAL:-phone-fixture-serial}"
     fi ;;
   connect)
-    if [[ -n "${AQM_ADB_LOG:-}" && ( "${STUB_NO_ROUTE_ALWAYS:-0}" == "1" || ( "${STUB_NO_ROUTE_UNTIL_RESTART:-0}" == "1" && ! -e "$STUB_LOG.restarted" ) ) ]]; then
+    if [[ -n "${AQM_ADB_LOG:-}" && "${STUB_TLS_EXPIRED_PREFIX:-}" != "" && "$2" == "${STUB_TLS_EXPIRED_PREFIX}"* ]]; then
+      echo "adb: failed to connect to '$2': SSLV3_ALERT_CERTIFICATE_UNKNOWN" >> "$AQM_ADB_LOG"
+    elif [[ -n "${AQM_ADB_LOG:-}" && ( "${STUB_NO_ROUTE_ALWAYS:-0}" == "1" || ( "${STUB_NO_ROUTE_UNTIL_RESTART:-0}" == "1" && ! -e "$STUB_LOG.restarted" ) ) ]]; then
       echo "adb: failed to connect: $2: No route to host" >> "$AQM_ADB_LOG"
     else
       if [[ "${STUB_CONNECT_ATTACHES_PHONE:-0}" == "1" || ( "${STUB_CONNECT_ATTACHES_PHONE_AFTER_RESTART:-0}" == "1" && -e "$STUB_LOG.restarted" ) ]]; then
@@ -482,6 +484,42 @@ class AutoConnectLocalNetworkTest(_DeployFixture):
         self.assertIn("Pair or connect the phone first", result.stderr)
         self.assertNotIn(" install ", f" {self._adb_calls()} ")
         self.assertFalse(self._gradle_ran())
+
+    def test_auto_connect_real_arp_parses_macos_unpadded_mac_and_rejects_incomplete(self):
+        # Exercise real arp_has_host parsing via a stub arp on PATH (no AQM_ARP_PROBE).
+        arp_stub = os.path.join(self.tools, "arp")
+        _write_exec(arp_stub, "#!/usr/bin/env bash\necho '? (192.0.2.10) at a:b:c:d:e:f on en0 ifscope [ethernet]'\n")
+        resolved = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+        )
+        self.assertNotEqual(resolved.returncode, 0)
+        self.assertIn("even though ARP resolves it", resolved.stderr)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", resolved.stderr)
+
+        _write_exec(arp_stub, "#!/usr/bin/env bash\necho '? (192.0.2.10) at (incomplete) on en0 ifscope [ethernet]'\n")
+        unresolved = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+        )
+        self.assertNotEqual(unresolved.returncode, 0)
+        self.assertIn("ARP did not resolve it", unresolved.stderr)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", unresolved.stderr)
+
+    def test_auto_connect_tailscale_tls_alert_is_not_masked_by_lan_no_route(self):
+        ts_stub = os.path.join(self.tmp.name, "tailscale")
+        _write_exec(ts_stub, "#!/usr/bin/env bash\necho '100.64.0.10  pixel-8-pro  user  android  -'\n")
+        result = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            STUB_TLS_EXPIRED_PREFIX="100.64.0.10:",
+            AQM_TAILSCALE_BIN=ts_stub,
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+            AQM_ARP_PROBE=self.arp_resolves,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pairing expired", result.stdout)
+        self.assertIn("100.64.0.10:41555", result.stdout)
+        self.assertNotIn("blocking this shell", result.stderr)
 
 
 class _HealthHandler(http.server.BaseHTTPRequestHandler):
