@@ -35,15 +35,34 @@ if [[ "$1" == "-s" ]]; then shift 2; fi
 case "$1" in
   devices)
     echo "List of devices attached"
-    for dev in ${STUB_DEVICES-emulator-5554}; do printf '%s\\tdevice\\n' "$dev"; done ;;
+    for dev in ${STUB_DEVICES-emulator-5554}; do printf '%s\\tdevice\\n' "$dev"; done
+    if [[ -e "$STUB_LOG.connected" ]]; then
+      printf '%s\\tdevice\\n' "${STUB_CONNECTED_SERIAL:-phone-fixture-serial}"
+    fi ;;
   connect)
-    if [[ -n "${AQM_ADB_LOG:-}" && ( "${STUB_NO_ROUTE_ALWAYS:-0}" == "1" || ( "${STUB_NO_ROUTE_UNTIL_RESTART:-0}" == "1" && ! -e "$STUB_LOG.restarted" ) ) ]]; then
+    if [[ -n "${AQM_ADB_LOG:-}" && "${STUB_TLS_EXPIRED_PREFIX:-}" != "" && "$2" == "${STUB_TLS_EXPIRED_PREFIX}"* ]]; then
+      echo "adb: failed to connect to '$2': SSLV3_ALERT_CERTIFICATE_UNKNOWN" >> "$AQM_ADB_LOG"
+    elif [[ -n "${AQM_ADB_LOG:-}" && ( "${STUB_NO_ROUTE_ALWAYS:-0}" == "1" || ( "${STUB_NO_ROUTE_UNTIL_RESTART:-0}" == "1" && ! -e "$STUB_LOG.restarted" ) ) ]]; then
       echo "adb: failed to connect: $2: No route to host" >> "$AQM_ADB_LOG"
+    else
+      if [[ "${STUB_CONNECT_ATTACHES_PHONE:-0}" == "1" || ( "${STUB_CONNECT_ATTACHES_PHONE_AFTER_RESTART:-0}" == "1" && -e "$STUB_LOG.restarted" ) ]]; then
+        : > "$STUB_LOG.connected"
+      fi
+    fi
+    if [[ -n "${AQM_ADB_LOG:-}" && "${STUB_TLS_EXPIRED:-0}" == "1" ]]; then
+      echo "adb: failed to connect to '$2': SSLV3_ALERT_CERTIFICATE_UNKNOWN" >> "$AQM_ADB_LOG"
     fi ;;
   kill-server)
     touch "$STUB_LOG.restarted" ;;
   start-server) echo "adb server started" ;;
-  pair) echo "Successfully paired to $2" ;;
+  pair)
+    if [[ "${STUB_PAIR_NO_ROUTE:-0}" == "1" ]]; then
+      if [[ -n "${AQM_ADB_LOG:-}" ]]; then
+        echo "adb: failed to pair: $2: No route to host" >> "$AQM_ADB_LOG"
+      fi
+      exit 1
+    fi
+    echo "Successfully paired to $2" ;;
   install) echo Success ;;
   exec-out) printf 'PNGDATA' ;;
   shell)
@@ -77,6 +96,7 @@ class _DeployFixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         root = self.tmp.name
         tools = os.path.join(root, "sdk", "platform-tools")
+        self.tools = tools
         os.makedirs(tools)
         _write_exec(os.path.join(tools, "adb"), ADB_STUB)
         # Keep wireless discovery hermetic on macOS: the script puts platform-tools first
@@ -93,10 +113,23 @@ class _DeployFixture(unittest.TestCase):
             "ANDROID_HOME": os.path.join(root, "sdk"),
             "AQM_GRADLEW": self.gradlew,
             "AQM_LAUNCH_WAIT_SECONDS": "1",
+            "AQM_TAILSCALE_BIN": "",
             "STUB_LOG": self.adb_log,
             "STUB_VERSION": self.expected_version,
             "STUB_PID": "4242",
         }
+
+    def _stub_dns_sd_endpoint(self, ip: str = "192.0.2.10", port: str = "41555") -> None:
+        body = (
+            "#!/usr/bin/env bash\n"
+            "case \"$1\" in\n"
+            "  -B) echo \"12:00:00.000  Add        2 10 local.  _adb-tls-connect._tcp.  fixture-instance\" ;;\n"
+            f"  -L) echo \"fixture-instance  _adb-tls-connect._tcp local.  can be reached at fixture-phone.local.:{port}\" ;;\n"
+            f"  -G) echo \"fixture-phone.local. {ip}\" ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        _write_exec(os.path.join(self.tools, "dns-sd"), body)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -202,16 +235,16 @@ class DeployTargetingTest(_DeployFixture):
 
     def test_phone_discovery_is_not_satisfied_by_an_attached_emulator(self):
         # A running emulator must not count as "the phone connected": the expired-pairing
-        # diagnostic still has to fire when only the emulator answers.
-        tmpdir = os.path.join(self.tmp.name, "t")
-        os.makedirs(tmpdir)
-        adb_log = os.path.join(tmpdir, f"adb.{os.getuid()}.log")
-        with open(adb_log, "w", encoding="utf-8") as fh:
-            fh.write("SSLV3_ALERT_CERTIFICATE_UNKNOWN\n")
+        # diagnostic still has to fire when only the emulator answers and the probe's
+        # newly appended adb log lines report the TLS alert.
+        self._stub_dns_sd_endpoint()
+        adb_log = os.path.join(self.tmp.name, f"adb.{os.getuid()}.log")
         result = self._deploy(
-            "--phone", STUB_DEVICES="emulator-5554", TMPDIR=tmpdir + "/", AQM_ADB_LOG=adb_log,
+            "--phone", STUB_DEVICES="emulator-5554", AQM_ADB_LOG=adb_log,
+            STUB_TLS_EXPIRED="1",
         )
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Connecting to discovered Wireless ADB endpoint (192.0.2.10:41555)", result.stdout)
         self.assertIn("pairing expired", result.stdout)
         self.assertEqual(self._installed_on(), [])
 
@@ -259,8 +292,12 @@ class WirelessPairingTest(_DeployFixture):
         self.server_log = os.path.join(root, "adb-server.log")
         self.probe_reachable = os.path.join(root, "tcp-probe-reachable")
         self.probe_unreachable = os.path.join(root, "tcp-probe-unreachable")
+        self.probe_ehostunreach = os.path.join(root, "tcp-probe-ehostunreach")
+        self.arp_resolves = os.path.join(root, "arp-resolves")
         _write_exec(self.probe_reachable, "#!/usr/bin/env bash\nexit 0\n")
         _write_exec(self.probe_unreachable, "#!/usr/bin/env bash\nexit 1\n")
+        _write_exec(self.probe_ehostunreach, "#!/usr/bin/env bash\nexit 3\n")
+        _write_exec(self.arp_resolves, "#!/usr/bin/env bash\nexit 0\n")
 
     def _wireless(self, **overrides):
         env = {
@@ -325,11 +362,164 @@ class WirelessPairingTest(_DeployFixture):
         self.assertNotIn("kill-server", calls)
         self.assertIn(f"pair {self.PAIR_ADDR} {self.CODE}", calls)
 
+    def test_no_route_with_ehostunreach_probe_and_arp_resolved_fails_without_pairing(self):
+        result = self._wireless(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+            AQM_ARP_PROBE=self.arp_resolves,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", result.stderr)
+        self.assertIn("No pairing code was used", result.stderr)
+        calls = self._calls()
+        self.assertNotIn("kill-server", calls)
+        self.assertNotIn("start-server", calls)
+        self.assertFalse(any(c.startswith("pair ") for c in calls), calls)
+        combined = result.stdout + result.stderr
+        self.assertNotIn("6-digit", combined)
+        self.assertNotIn("pairing expired", combined)
+
+    def test_pair_failure_with_new_no_route_log_prints_local_network_hint(self):
+        result = self._wireless(STUB_PAIR_NO_ROUTE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", result.stderr)
+        calls = self._calls()
+        self.assertEqual(calls.count(f"pair {self.PAIR_ADDR} {self.CODE}"), 1, calls)
+
     def test_pairing_prompt_mentions_pairing_dialog(self):
         with open(DEPLOY, encoding="utf-8") as fh:
             script = fh.read()
         self.assertIn("pairing dialog", script)
         self.assertNotIn("Enter Pairing IP:Port", script)
+
+
+class AutoConnectLocalNetworkTest(_DeployFixture):
+    """Issue #30: --phone auto-connect distinguishes macOS Local Network blocks
+    (shell-blocked EHOSTUNREACH or a stale adb server) from an expired TLS pairing,
+    inspecting only log lines appended by the current connect attempt.
+    """
+
+    ENDPOINT = "192.0.2.10:41555"
+
+    def setUp(self):
+        super().setUp()
+        root = self.tmp.name
+        self.server_log = os.path.join(root, "adb-server.log")
+        self.probe_reachable = os.path.join(root, "tcp-probe-reachable")
+        self.probe_ehostunreach = os.path.join(root, "tcp-probe-ehostunreach")
+        self.arp_resolves = os.path.join(root, "arp-resolves")
+        _write_exec(self.probe_reachable, "#!/usr/bin/env bash\nexit 0\n")
+        _write_exec(self.probe_ehostunreach, "#!/usr/bin/env bash\nexit 3\n")
+        _write_exec(self.arp_resolves, "#!/usr/bin/env bash\nexit 0\n")
+        self._stub_dns_sd_endpoint()
+
+    def _calls(self):
+        return [line.strip() for line in self._adb_calls().splitlines()]
+
+    def _phone(self, **overrides):
+        env = {
+            "AQM_ADB_LOG": self.server_log,
+            "STUB_DEVICES": "",
+            **overrides,
+        }
+        return self._deploy("--phone", **env)
+
+    def test_auto_connect_shell_blocked_ehostunreach_reports_local_network_not_expired_pairing(self):
+        with open(self.server_log, "w", encoding="utf-8") as fh:
+            fh.write("SSLV3_ALERT_CERTIFICATE_UNKNOWN\n")
+        result = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+            AQM_ARP_PROBE=self.arp_resolves,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Connecting to discovered Wireless ADB endpoint ({self.ENDPOINT})", result.stdout)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", result.stderr)
+        self.assertIn("even though ARP resolves it", result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertNotIn("pairing expired", combined)
+        calls = self._calls()
+        self.assertNotIn("kill-server", calls)
+        self.assertNotIn("start-server", calls)
+        self.assertNotIn(" install ", f" {self._adb_calls()} ")
+        self.assertFalse(self._gradle_ran())
+
+    def test_auto_connect_restarts_adb_once_and_connects_after_stale_server(self):
+        result = self._phone(
+            STUB_NO_ROUTE_UNTIL_RESTART="1",
+            STUB_CONNECT_ATTACHES_PHONE_AFTER_RESTART="1",
+            AQM_TCP_PROBE=self.probe_reachable,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self._calls()
+        self.assertEqual(calls.count("kill-server"), 1, calls)
+        self.assertEqual(calls.count("start-server"), 1, calls)
+        self.assertIn("Restarting adb server once", result.stdout)
+        self.assertIn("-s phone-fixture-serial install", self._adb_calls())
+        self.assertNotIn("pairing expired", result.stdout + result.stderr)
+
+    def test_auto_connect_persistent_no_route_after_restart_fails_with_local_network_hint(self):
+        result = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_reachable,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        calls = self._calls()
+        self.assertEqual(calls.count("kill-server"), 1, calls)
+        self.assertEqual(calls.count("start-server"), 1, calls)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertNotIn("pairing expired", combined)
+        self.assertNotIn(" install ", f" {self._adb_calls()} ")
+        self.assertFalse(self._gradle_ran())
+
+    def test_auto_connect_stale_tls_log_without_new_alert_does_not_report_expired_pairing(self):
+        with open(self.server_log, "w", encoding="utf-8") as fh:
+            fh.write("SSLV3_ALERT_CERTIFICATE_UNKNOWN\n")
+        result = self._phone(AQM_TCP_PROBE=self.probe_reachable)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Connecting to discovered Wireless ADB endpoint ({self.ENDPOINT})", result.stdout)
+        combined = result.stdout + result.stderr
+        self.assertNotIn("pairing expired", combined)
+        self.assertIn("Pair or connect the phone first", result.stderr)
+        self.assertNotIn(" install ", f" {self._adb_calls()} ")
+        self.assertFalse(self._gradle_ran())
+
+    def test_auto_connect_real_arp_parses_macos_unpadded_mac_and_rejects_incomplete(self):
+        # Exercise real arp_has_host parsing via a stub arp on PATH (no AQM_ARP_PROBE).
+        arp_stub = os.path.join(self.tools, "arp")
+        _write_exec(arp_stub, "#!/usr/bin/env bash\necho '? (192.0.2.10) at a:b:c:d:e:f on en0 ifscope [ethernet]'\n")
+        resolved = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+        )
+        self.assertNotEqual(resolved.returncode, 0)
+        self.assertIn("even though ARP resolves it", resolved.stderr)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", resolved.stderr)
+
+        _write_exec(arp_stub, "#!/usr/bin/env bash\necho '? (192.0.2.10) at (incomplete) on en0 ifscope [ethernet]'\n")
+        unresolved = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+        )
+        self.assertNotEqual(unresolved.returncode, 0)
+        self.assertIn("ARP did not resolve it", unresolved.stderr)
+        self.assertIn("System Settings -> Privacy & Security -> Local Network", unresolved.stderr)
+
+    def test_auto_connect_tailscale_tls_alert_is_not_masked_by_lan_no_route(self):
+        ts_stub = os.path.join(self.tmp.name, "tailscale")
+        _write_exec(ts_stub, "#!/usr/bin/env bash\necho '100.64.0.10  pixel-8-pro  user  android  -'\n")
+        result = self._phone(
+            STUB_NO_ROUTE_ALWAYS="1",
+            STUB_TLS_EXPIRED_PREFIX="100.64.0.10:",
+            AQM_TAILSCALE_BIN=ts_stub,
+            AQM_TCP_PROBE=self.probe_ehostunreach,
+            AQM_ARP_PROBE=self.arp_resolves,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pairing expired", result.stdout)
+        self.assertIn("100.64.0.10:41555", result.stdout)
+        self.assertNotIn("blocking this shell", result.stderr)
 
 
 class _HealthHandler(http.server.BaseHTTPRequestHandler):
