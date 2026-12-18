@@ -29,6 +29,7 @@ from collector.storage import QuotaStorage
 logger = logging.getLogger("ai_quota_monitor.server")
 
 SIGNATURE_HEADER = "X-AQM-Signature"
+RESPONSE_SIGNATURE_HEADER = "X-AQM-Response-Signature"
 SIGNATURE_WINDOW_SECONDS = 120
 _NONCE_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _SIGNATURE_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -43,6 +44,41 @@ def compute_request_signature(token: str, method: str, path: str, t: int, nonce:
     key = (token or "").strip().encode("utf-8")
     message = f"{str(method).upper()}\n{path}\n{int(t)}\n{nonce}".encode("utf-8")
     return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def compute_response_signature(token: str, nonce: str, status_code: int, body_bytes: bytes) -> str:
+    """HMAC-SHA256 hex authenticating a collector response on the LAN path.
+
+    Message: f"{nonce}\\n{status_code}\\n{sha256_hex(body_bytes)}" keyed by the
+    trimmed bearer token. Binds the response body and status to the nonce the
+    client sent, so a hostile Wi-Fi cannot forge a snapshot or replay another.
+    """
+    key = (token or "").strip().encode("utf-8")
+    body_digest = hashlib.sha256(body_bytes or b"").hexdigest()
+    message = f"{nonce or ''}\n{int(status_code)}\n{body_digest}".encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def _extract_request_nonce(header_value: Optional[str]) -> str:
+    """Best-effort `n=<nonce>` extraction from `X-AQM-Signature`, never raises.
+
+    Returns the nonce only when it matches the expected lowercase hex shape,
+    even if `t`/`s` are missing, malformed, expired, or replayed, so every error
+    response on the LAN path can still be bound to the request's nonce.
+    """
+    if not header_value or not isinstance(header_value, str):
+        return ""
+    try:
+        for chunk in header_value.split(","):
+            key, sep, raw = chunk.partition("=")
+            if not sep or key.strip() != "n":
+                continue
+            candidate = raw.strip()
+            if _NONCE_RE.match(candidate):
+                return candidate
+    except Exception:
+        return ""
+    return ""
 
 
 def _parse_signature_header(value: Optional[str]):
@@ -258,15 +294,46 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
         message = format % args
         sys.stderr.write(f"[{self.log_date_time_string()}] {_sanitize_log_text(message)}\n")
 
+    def _request_nonce(self) -> str:
+        """Safely read the request nonce so LAN error responses can be bound to it."""
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return ""
+        try:
+            header_value = headers.get(SIGNATURE_HEADER)
+        except Exception:
+            return ""
+        return _extract_request_nonce(header_value)
+
     def _send_json_response(self, status_code: int, data: Dict[str, Any]) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        if not self.allow_bearer and (self.bearer_token or "").strip():
+            signature = compute_response_signature(
+                self.bearer_token,
+                self._request_nonce(),
+                status_code,
+                body,
+            )
+            self.send_header(RESPONSE_SIGNATURE_HEADER, signature)
         self.end_headers()
         self.wfile.write(body)
         self.close_connection = True
+
+    def send_error(
+        self,
+        code: int,
+        message: Optional[str] = None,
+        explain: Optional[str] = None,
+    ) -> None:
+        """Sign JSON errors on the LAN listener; keep Tailscale's default untouched."""
+        if self.allow_bearer:
+            super().send_error(code, message, explain)
+            return
+        self._send_json_response(code, {"error": message or "Error"})
 
     def _is_bearer_authenticated(self) -> bool:
         """Verify Authorization: Bearer <token> against configured bearer_token.

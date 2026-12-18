@@ -242,37 +242,60 @@ open class TailscaleApiClient(
             requestBuilder.get()
         }
 
+        val httpClient = if (auth == CollectorAuth.SIGNED) lanClient else bearerClient
         when (auth) {
             CollectorAuth.BEARER -> {
                 if (!token.isNullOrBlank()) {
                     requestBuilder.addHeader("Authorization", "Bearer $token")
                 }
-            }
-            CollectorAuth.SIGNED -> {
-                // Never attach an Authorization header on the LAN path: only the
-                // single-use, path-bound signature leaves the phone in the clear.
-                if (!token.isNullOrBlank()) {
-                    requestBuilder.addHeader(
-                        RequestSigner.HEADER_NAME,
-                        RequestSigner.headerValue(
-                            token = token,
-                            method = method,
-                            path = RequestSigner.requestPath(cleanUrl),
-                            clockMillis = clockMillis,
-                            nonceGenerator = nonceGenerator
-                        )
-                    )
+                return httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("${transportLabel(auth)} HTTP $operation error: HTTP ${response.code}")
+                    }
+                    val bodyString = response.body?.string() ?: throw IOException(emptyBodyMessage)
+                    json.decodeFromString<QuotaSnapshot>(bodyString)
                 }
             }
-        }
+            CollectorAuth.SIGNED -> {
+                // Never send an unsigned LAN request or attach Authorization on this
+                // path: only the single-use, path-bound signature leaves the phone.
+                val signedToken = token?.takeIf { it.isNotBlank() }
+                    ?: throw IOException("LAN response signature verification failed")
+                val requestNonce = nonceGenerator()
+                requestBuilder.addHeader(
+                    RequestSigner.HEADER_NAME,
+                    RequestSigner.headerValue(
+                        token = signedToken,
+                        method = method,
+                        path = RequestSigner.requestPath(cleanUrl),
+                        epochSeconds = clockMillis() / 1000L,
+                        nonceHex = requestNonce
+                    )
+                )
 
-        val httpClient = if (auth == CollectorAuth.SIGNED) lanClient else bearerClient
-        httpClient.newCall(requestBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("${transportLabel(auth)} HTTP $operation error: HTTP ${response.code}")
+                return httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    // Read raw wire bytes once and authenticate them BEFORE checking
+                    // status or parsing JSON, so a MITM cannot forge errors or snapshots.
+                    val rawBytes = response.body?.bytes() ?: ByteArray(0)
+                    if (!RequestSigner.verifyResponseSignature(
+                            token = signedToken,
+                            nonceHex = requestNonce,
+                            statusCode = response.code,
+                            bodyBytes = rawBytes,
+                            signatureHeader = response.header(RequestSigner.RESPONSE_HEADER_NAME)
+                        )
+                    ) {
+                        throw IOException("LAN response signature verification failed")
+                    }
+                    if (!response.isSuccessful) {
+                        throw IOException("${transportLabel(auth)} HTTP $operation error: HTTP ${response.code}")
+                    }
+                    if (rawBytes.isEmpty()) {
+                        throw IOException(emptyBodyMessage)
+                    }
+                    json.decodeFromString<QuotaSnapshot>(rawBytes.toString(Charsets.UTF_8))
+                }
             }
-            val bodyString = response.body?.string() ?: throw IOException(emptyBodyMessage)
-            return json.decodeFromString<QuotaSnapshot>(bodyString)
         }
     }
 

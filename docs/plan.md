@@ -102,6 +102,27 @@ redacts them without Location Services); `python3 -m collector lan-trust
 the entry (deduplicated by subnet plus MAC). Because the watcher re-evaluates
 trust every tick, leaving home closes the listener and returning reopens it.
 
+**Authenticated LAN responses.** Every LAN listener response carries
+`X-AQM-Response-Signature: <64-char lowercase hex HMAC-SHA256>` computed as
+`HMAC-SHA256(token.strip(), f"{nonce}\n{status_code}\n{sha256_hex(raw_body_bytes)}")`
+over the exact JSON bytes sent on the wire, where `nonce` is the request's
+`n=<nonce>` value when present and valid (`""` otherwise, so `401`/`404`/`400`
+and `send_error` paths such as `501` unsupported methods are authenticated too).
+The Android LAN client generates one nonce per request, reads the response bytes
+once, and verifies the response signature in constant time **before** checking
+HTTP status or parsing JSON; missing, malformed, replayed, tampered-body, or
+status-mismatched signatures throw `IOException("LAN response signature
+verification failed")` (scrubbed — never logging or embedding the token or
+signature), so the repository treats LAN as unreachable and falls back to the
+next collector path or Gist relay. The primary Tailscale listener
+(`allow_bearer = True`) never emits `X-AQM-Response-Signature` and keeps its
+existing bearer behavior. Shared fixed contract vector (asserted in both the
+Python collector and Kotlin app suites): token `test-token-0000`, nonce
+`00112233445566778899aabbccddeeff`, status `200`, body bytes `{"ok":true}`,
+body SHA-256 `4062edaf750fb8074e7e83e0c9028c94e32468a8b6f1614774328ef045150f93`,
+expected signature
+`8fe8440ef9df5ec9f9f2ce31be6e506510e49a06a05494ee00c5ed367644294e`.
+
 **Endpoint order.** Each refresh tries the last collector path that worked
 first, then the other collector path: last-good → Tailscale bearer → LAN HMAC
 signature. The Gist relay is fetched only after both collector paths fail

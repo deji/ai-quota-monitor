@@ -1,6 +1,7 @@
 package com.aiquotamonitor.data.remote
 
 import java.net.URI
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import javax.crypto.Mac
@@ -21,12 +22,18 @@ import javax.crypto.spec.SecretKeySpec
  *
  * The collector checks `|now - t| <= 120s` and rejects a replayed nonce inside that
  * window. A hostile Wi-Fi therefore only ever observes a single-use, path-bound,
- * short-lived signature — never the token itself. Contract vectors are asserted in both
- * the app JUnit suite and the collector test suite.
+ * short-lived signature — never the token itself.
+ *
+ * LAN responses are authenticated in the opposite direction with
+ * `X-AQM-Response-Signature: <64-char lowercase hex HMAC-SHA256>` over
+ * `"<nonce>\n<statusCode>\n<sha256Hex(rawBodyBytes)>"`, keyed by the same trimmed
+ * token and bound to the request nonce. Contract vectors are asserted in both the
+ * app JUnit suite and the collector test suite.
  */
 object RequestSigner {
 
     const val HEADER_NAME: String = "X-AQM-Signature"
+    const val RESPONSE_HEADER_NAME: String = "X-AQM-Response-Signature"
 
     private const val HMAC_ALGORITHM = "HmacSHA256"
     private const val NONCE_BYTE_COUNT = 16
@@ -75,6 +82,51 @@ object RequestSigner {
         epochSeconds = clockMillis() / 1000L,
         nonceHex = nonceGenerator()
     )
+
+    /**
+     * Lowercase hex HMAC-SHA256 authenticating a LAN collector response.
+     *
+     * Message: `"$nonceHex\n$statusCode\n<sha256Hex(bodyBytes)>"` keyed by
+     * `token.trim()` as UTF-8 bytes. Mirrors `compute_response_signature` in
+     * `collector/server.py`.
+     */
+    fun computeResponseSignature(
+        token: String,
+        nonceHex: String,
+        statusCode: Int,
+        bodyBytes: ByteArray
+    ): String {
+        val bodySha256Hex = MessageDigest.getInstance("SHA-256").digest(bodyBytes).toHex()
+        val mac = Mac.getInstance(HMAC_ALGORITHM)
+        mac.init(SecretKeySpec(token.trim().toByteArray(Charsets.UTF_8), HMAC_ALGORITHM))
+        val message = "$nonceHex\n$statusCode\n$bodySha256Hex"
+        return mac.doFinal(message.toByteArray(Charsets.UTF_8)).toHex()
+    }
+
+    /**
+     * Constant-time check of the collector's `X-AQM-Response-Signature`.
+     *
+     * Fails closed on a blank token, a missing/blank header, or anything that is not
+     * exactly 64 lowercase hex characters. Never includes the token or signature in
+     * any error path (callers throw a fixed scrubbed message).
+     */
+    fun verifyResponseSignature(
+        token: String,
+        nonceHex: String,
+        statusCode: Int,
+        bodyBytes: ByteArray,
+        signatureHeader: String?
+    ): Boolean {
+        if (token.isBlank() || signatureHeader.isNullOrBlank()) return false
+        val trimmed = signatureHeader.trim()
+        if (trimmed.length != 64) return false
+        if (!trimmed.all { it in '0'..'9' || it in 'a'..'f' }) return false
+        val expected = computeResponseSignature(token, nonceHex, statusCode, bodyBytes)
+        return MessageDigest.isEqual(
+            expected.toByteArray(Charsets.US_ASCII),
+            trimmed.toByteArray(Charsets.US_ASCII)
+        )
+    }
 
     /** 16 cryptographically random bytes as 32 lowercase hex characters. */
     fun newNonce(random: SecureRandom = SecureRandom()): String {
