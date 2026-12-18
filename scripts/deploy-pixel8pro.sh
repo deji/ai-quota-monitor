@@ -131,28 +131,32 @@ adb_server_log() {
 # Detect an expired Wireless ADB TLS pairing: the endpoint still accepts TCP (so it
 # looks "reachable"), but the device no longer trusts this Mac's ADB key and adb
 # logs SSLV3_ALERT_CERTIFICATE_UNKNOWN. Silently retrying `adb connect` never fixes it.
+# Only inspect log lines appended by the current probe so a stale alert never misleads.
 warn_if_wireless_tls_pairing_expired() {
   local ep="${1:-}"
-  local adb_log
-  adb_log="$(adb_server_log)"
-  if [[ ! -f "$adb_log" ]]; then
-    return 0
-  fi
-  if tail -n 25 "$adb_log" 2>/dev/null | grep -q "SSLV3_ALERT_CERTIFICATE_UNKNOWN"; then
+  local appended="${2:-}"
+  if [[ "$appended" == *"SSLV3_ALERT_CERTIFICATE_UNKNOWN"* ]]; then
     echo "==> NOTE: Pixel 8 Pro is reachable at $ep, but Wireless ADB TLS certificate failed (SSLV3_ALERT_CERTIFICATE_UNKNOWN — pairing expired)."
     echo "==> Tap 'Pair device with pairing code' in Developer Options -> Wireless debugging and run: adb pair <ip>:<pairing-port> <6-digit-code>"
   fi
 }
 
-# Non-adb TCP probe (2s timeout). A refused connection still proves the host answered,
-# so ECONNREFUSED counts as reachable; timeout/no-route do not.
-tcp_reachable() {
+# Non-adb TCP probe (2s timeout). Exit status distinguishes outcomes:
+#   0 reachable (connected or ECONNREFUSED)
+#   3 EHOSTUNREACH (the shell itself cannot reach the host)
+#   1 any other failure (timeout, malformed IP:port, other OSError)
+probe_tcp_status() {
   local ep="${1:-}"
   local host="${ep%:*}"
   local port="${ep##*:}"
   if [[ -n "${AQM_TCP_PROBE:-}" ]]; then
-    if "$AQM_TCP_PROBE" "$host" "$port"; then
+    local rc=0
+    "$AQM_TCP_PROBE" "$host" "$port" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
       return 0
+    fi
+    if [[ "$rc" -eq 3 ]]; then
+      return 3
     fi
     return 1
   fi
@@ -174,8 +178,49 @@ except ConnectionRefusedError:
 except OSError as exc:
     if exc.errno == errno.ECONNREFUSED:
         sys.exit(0)
+    if exc.errno == errno.EHOSTUNREACH:
+        sys.exit(3)
     sys.exit(1)
 PY
+}
+
+tcp_reachable() {
+  local rc=0
+  probe_tcp_status "${1:-}" || rc=$?
+  [[ "$rc" -eq 0 ]]
+}
+
+# Whether the ARP table resolves <ip> to a MAC address (the host is on the LAN, so
+# EHOSTUNREACH/No route to host can indicate a macOS Local Network permission block).
+# Overridable via AQM_ARP_PROBE for hermetic tests; pure-bash matching (no pipelines).
+arp_has_host() {
+  local ip="${1:-}"
+  if [[ -n "${AQM_ARP_PROBE:-}" ]]; then
+    local rc=0
+    "$AQM_ARP_PROBE" "$ip" || rc=$?
+    return "$rc"
+  fi
+  if ! command -v arp >/dev/null 2>&1; then
+    return 1
+  fi
+  local out
+  out="$(arp -n "$ip" 2>/dev/null || true)"
+  if [[ -z "$out" ]]; then
+    return 1
+  fi
+  case "$out" in
+    *incomplete*|*Incomplete*|*INCOMPLETE*|*"no entry"*|*"No entry"*|*"NO ENTRY"*) return 1 ;;
+  esac
+  [[ "$out" =~ ([0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2} ]]
+}
+
+report_shell_blocked_local_network() {
+  local ip="${1:-}"
+  if arp_has_host "$ip"; then
+    echo "ERROR: macOS Local Network permission is blocking this shell from reaching $ip (No route to host / EHOSTUNREACH) even though ARP resolves it. Grant access in System Settings -> Privacy & Security -> Local Network -> enable the app or tool running this shell and restart it, or run the deploy from Terminal. No pairing code was used." >&2
+  else
+    echo "ERROR: $ip returned No route to host / EHOSTUNREACH and ARP did not resolve it — the phone may be asleep or unreachable on Wi-Fi, or macOS Local Network permission in System Settings -> Privacy & Security -> Local Network may be blocking this shell. No pairing code was used." >&2
+  fi
 }
 
 adb_log_line_count() {
@@ -201,12 +246,17 @@ adb_log_appended_since() {
 ensure_adb_server_can_reach() {
   local ep="${1:-}"
   local ip="${ep%:*}"
-  local log before appended
+  local log before appended probe_rc
   log="$(adb_server_log)"
   before="$(adb_log_line_count "$log")"
   adb connect "$ep" >/dev/null 2>&1 || true
   appended="$(adb_log_appended_since "$log" "$before")"
-  if [[ "$appended" == *"No route to host"* ]] && tcp_reachable "$ep"; then
+  if [[ "$appended" != *"No route to host"* ]]; then
+    return 0
+  fi
+  probe_rc=0
+  probe_tcp_status "$ep" || probe_rc=$?
+  if [[ "$probe_rc" -eq 0 ]]; then
     echo "==> NOTE: adb server cannot reach $ip (No route to host) but the phone answers a plain socket — the adb server lacks macOS Local Network access. Restarting adb server once..."
     adb kill-server >/dev/null 2>&1 || true
     adb start-server >/dev/null 2>&1 || true
@@ -219,6 +269,10 @@ ensure_adb_server_can_reach() {
       echo "ERROR: adb server still cannot reach $ip (No route to host) after restart. Grant macOS Local Network access to the app that runs adb in System Settings -> Privacy & Security -> Local Network, then retry. No pairing code was used." >&2
       exit 1
     fi
+  elif [[ "$probe_rc" -eq 3 ]]; then
+    # The shell itself gets EHOSTUNREACH: the emulator/server restart cannot fix it.
+    report_shell_blocked_local_network "$ip"
+    exit 1
   fi
 }
 
@@ -229,6 +283,7 @@ auto_connect_wireless_adb() {
   echo "==> Discovering paired Wireless ADB service over mDNS (_adb-tls-connect._tcp)..."
   local endpoints
   endpoints="$(python3 - <<'PY'
+import os
 import re
 import subprocess
 import sys
@@ -252,8 +307,15 @@ for line in browse.splitlines():
             if inst and inst not in instances:
                 instances.append(inst)
 
+if "AQM_TAILSCALE_BIN" in os.environ:
+    # Hermetic tests set AQM_TAILSCALE_BIN="" to skip host Tailscale lookups entirely.
+    ts_override = os.environ.get("AQM_TAILSCALE_BIN", "")
+    ts_bins = (ts_override,) if ts_override else ()
+else:
+    ts_bins = ("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale")
+
 ts_ip = None
-for ts_bin in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"):
+for ts_bin in ts_bins:
     try:
         ts_out = subprocess.check_output([ts_bin, "status"], text=True, stderr=subprocess.DEVNULL)
         for line in ts_out.splitlines():
@@ -285,17 +347,68 @@ for inst in instances:
     sys.exit(0)
 PY
 )"
+  local log before appended last_ep="" no_route_ep="" ep ep_before ep_appended
+  local probe_rc diag_ep diag_ip
+  log="$(adb_server_log)"
+  before="$(adb_log_line_count "$log")"
   if [[ -n "$endpoints" ]]; then
     for ep in $endpoints; do
       echo "==> Connecting to discovered Wireless ADB endpoint ($ep)..."
+      ep_before="$(adb_log_line_count "$log")"
       adb connect "$ep" >/dev/null 2>&1 || true
+      ep_appended="$(adb_log_appended_since "$log" "$ep_before")"
+      last_ep="$ep"
+      if [[ "$ep_appended" == *"No route to host"* ]]; then
+        no_route_ep="$ep"
+      fi
       if phone_attached; then
         break
       fi
     done
   fi
   if ! phone_attached; then
-    warn_if_wireless_tls_pairing_expired "${ep:-}"
+    appended="$(adb_log_appended_since "$log" "$before")"
+    if [[ "$appended" == *"No route to host"* ]]; then
+      diag_ep="${no_route_ep:-$last_ep}"
+      diag_ip="${diag_ep%:*}"
+      probe_rc=0
+      probe_tcp_status "$diag_ep" || probe_rc=$?
+      if [[ "$probe_rc" -eq 0 ]]; then
+        echo "==> NOTE: adb server cannot reach $diag_ip (No route to host) but the phone answers a plain socket — the adb server lacks macOS Local Network access. Restarting adb server once..."
+        adb kill-server >/dev/null 2>&1 || true
+        adb start-server >/dev/null 2>&1 || true
+        # The restarted server may log to a different file than the stale one did.
+        log="$(adb_server_log)"
+        before="$(adb_log_line_count "$log")"
+        if [[ -n "$endpoints" ]]; then
+          for ep in $endpoints; do
+            echo "==> Retrying discovered Wireless ADB endpoint ($ep)..."
+            adb connect "$ep" >/dev/null 2>&1 || true
+            last_ep="$ep"
+            if phone_attached; then
+              break
+            fi
+          done
+        fi
+        if ! phone_attached; then
+          appended="$(adb_log_appended_since "$log" "$before")"
+          if [[ "$appended" == *"No route to host"* ]]; then
+            echo "ERROR: adb server still cannot reach $diag_ip (No route to host) after restart. Grant macOS Local Network access to the app that runs adb in System Settings -> Privacy & Security -> Local Network, then retry. No pairing code was used." >&2
+            exit 1
+          fi
+          warn_if_wireless_tls_pairing_expired "${last_ep:-}" "$appended"
+        fi
+      elif [[ "$probe_rc" -eq 3 ]]; then
+        # The shell itself is blocked: restarting adb cannot help and pairing is not expired.
+        report_shell_blocked_local_network "$diag_ip"
+        exit 1
+      else
+        # Generic unreachable (e.g. probe_rc=1): never misreport an expired pairing.
+        return 0
+      fi
+    else
+      warn_if_wireless_tls_pairing_expired "${last_ep:-}" "$appended"
+    fi
   fi
 }
 
@@ -307,7 +420,17 @@ if [[ "$WIRELESS_PAIR" -eq 1 ]]; then
   if [[ -n "$PAIR_ADDR" ]]; then
     ensure_adb_server_can_reach "$PAIR_ADDR"
     read -r -p "Enter 6-digit Wi-Fi pairing code: " PAIR_CODE
-    adb pair "$PAIR_ADDR" "$PAIR_CODE"
+    PAIR_LOG="$(adb_server_log)"
+    PAIR_BEFORE="$(adb_log_line_count "$PAIR_LOG")"
+    PAIR_RC=0
+    adb pair "$PAIR_ADDR" "$PAIR_CODE" || PAIR_RC=$?
+    PAIR_APPENDED="$(adb_log_appended_since "$PAIR_LOG" "$PAIR_BEFORE")"
+    if [[ "$PAIR_RC" -ne 0 ]]; then
+      if [[ "$PAIR_APPENDED" == *"No route to host"* ]]; then
+        echo "ERROR: adb pair failed because macOS Local Network permission is blocking this shell from reaching ${PAIR_ADDR%:*} (No route to host). Grant access in System Settings -> Privacy & Security -> Local Network -> enable the app or tool running this shell and restart it, or run the deploy from Terminal." >&2
+      fi
+      exit "$PAIR_RC"
+    fi
   fi
   echo "3. Look at the main 'Wireless debugging' screen under 'IP address & Port' (note: this port differs from the pairing port)."
   read -r -p "Enter Connect IP:Port (or press Enter to auto-discover via Bonjour): " CONNECT_ADDR
