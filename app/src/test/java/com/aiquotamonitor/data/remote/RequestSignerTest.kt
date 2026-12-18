@@ -10,7 +10,10 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RequestSignerTest {
@@ -23,6 +26,12 @@ class RequestSignerTest {
     private val contractNonce = "00112233445566778899aabbccddeeff"
     private val contractSignature =
         "cdf107c8de97ba1ded8fa4808491e004f4f40991c84463876f6fa293eae1aa38"
+
+    /** Shared response contract vector: nonce, status 200, body `{"ok":true}`. */
+    private val responseContractStatus = 200
+    private val responseContractBody = """{"ok":true}""".toByteArray(Charsets.UTF_8)
+    private val responseContractSignature =
+        "8fe8440ef9df5ec9f9f2ce31be6e506510e49a06a05494ee00c5ed367644294e"
 
     @Test
     fun contractVectorMatchesCollector() {
@@ -48,6 +57,126 @@ class RequestSignerTest {
             nonceHex = contractNonce
         )
         assertEquals("t=1700000000,n=$contractNonce,s=$contractSignature", header)
+    }
+
+    @Test
+    fun responseContractVectorMatchesCollector() {
+        assertEquals(
+            responseContractSignature,
+            RequestSigner.computeResponseSignature(
+                token = contractToken,
+                nonceHex = contractNonce,
+                statusCode = responseContractStatus,
+                bodyBytes = responseContractBody
+            )
+        )
+        assertTrue(
+            RequestSigner.verifyResponseSignature(
+                token = contractToken,
+                nonceHex = contractNonce,
+                statusCode = responseContractStatus,
+                bodyBytes = responseContractBody,
+                signatureHeader = responseContractSignature
+            )
+        )
+        assertTrue(
+            RequestSigner.verifyResponseSignature(
+                token = "  $contractToken\n",
+                nonceHex = contractNonce,
+                statusCode = responseContractStatus,
+                bodyBytes = responseContractBody,
+                signatureHeader = "  $responseContractSignature  "
+            )
+        )
+    }
+
+    @Test
+    fun responseSignatureBindsTokenNonceStatusAndBody() {
+        val base = responseContractSignature
+        assertNotEquals(
+            base,
+            RequestSigner.computeResponseSignature(
+                "other-token-0000", contractNonce, 200, responseContractBody
+            )
+        )
+        assertNotEquals(
+            base,
+            RequestSigner.computeResponseSignature(
+                contractToken, "ff".repeat(16), 200, responseContractBody
+            )
+        )
+        assertNotEquals(
+            base,
+            RequestSigner.computeResponseSignature(
+                contractToken, contractNonce, 201, responseContractBody
+            )
+        )
+        assertNotEquals(
+            base,
+            RequestSigner.computeResponseSignature(
+                contractToken, contractNonce, 200, """{"ok":false}""".toByteArray(Charsets.UTF_8)
+            )
+        )
+    }
+
+    @Test
+    fun verifyResponseSignatureRejectsMismatchesAndMalformedHeaders() {
+        val token = contractToken
+        val nonce = contractNonce
+        val status = responseContractStatus
+        val body = responseContractBody
+
+        assertFalse(
+            "wrong nonce",
+            RequestSigner.verifyResponseSignature(
+                token, "ff".repeat(16), status, body, responseContractSignature
+            )
+        )
+        assertFalse(
+            "wrong status",
+            RequestSigner.verifyResponseSignature(
+                token, nonce, 201, body, responseContractSignature
+            )
+        )
+        assertFalse(
+            "tampered body",
+            RequestSigner.verifyResponseSignature(
+                token, nonce, status, """{"ok":false}""".toByteArray(Charsets.UTF_8),
+                responseContractSignature
+            )
+        )
+        assertFalse(
+            "uppercase hex",
+            RequestSigner.verifyResponseSignature(
+                token, nonce, status, body, responseContractSignature.uppercase()
+            )
+        )
+        assertFalse(
+            "short hex",
+            RequestSigner.verifyResponseSignature(
+                token, nonce, status, body, responseContractSignature.dropLast(1)
+            )
+        )
+        assertFalse(
+            "malformed hex",
+            RequestSigner.verifyResponseSignature(
+                token, nonce, status, body, "z" + responseContractSignature.drop(1)
+            )
+        )
+        assertFalse(
+            "blank token",
+            RequestSigner.verifyResponseSignature(
+                "   ", nonce, status, body, responseContractSignature
+            )
+        )
+        assertFalse(
+            "missing header",
+            RequestSigner.verifyResponseSignature(token, nonce, status, body, null)
+        )
+        assertFalse(
+            "blank header",
+            RequestSigner.verifyResponseSignature(token, nonce, status, body, "   ")
+        )
     }
 
     @Test
@@ -153,8 +282,11 @@ class RequestSignerTest {
         assertNull(capture.request.header(RequestSigner.HEADER_NAME))
     }
 
-    /** Records the outgoing request and answers with the demo snapshot JSON. */
-    private class RequestCapture {
+    /**
+     * Records the outgoing request and answers with the demo snapshot JSON, signing
+     * the response for whatever `n=<nonce>` the signed request carried.
+     */
+    private inner class RequestCapture {
         lateinit var request: Request
         private val body: String = Json.encodeToString(
             QuotaSnapshot.serializer(),
@@ -164,14 +296,36 @@ class RequestSignerTest {
         fun okHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 request = chain.request()
-                Response.Builder()
+                val bodyBytes = body.toByteArray(Charsets.UTF_8)
+                val builder = Response.Builder()
                     .request(request)
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .body(body.toResponseBody("application/json".toMediaType()))
-                    .build()
+                    .body(bodyBytes.toResponseBody("application/json".toMediaType()))
+                request.header(RequestSigner.HEADER_NAME)
+                    ?.let(::nonceFromSignatureHeader)
+                    ?.let { nonce ->
+                        builder.header(
+                            RequestSigner.RESPONSE_HEADER_NAME,
+                            RequestSigner.computeResponseSignature(
+                                token = contractToken,
+                                nonceHex = nonce,
+                                statusCode = 200,
+                                bodyBytes = bodyBytes
+                            )
+                        )
+                    }
+                builder.build()
             }
             .build()
+
+        private fun nonceFromSignatureHeader(header: String): String? =
+            header.split(",")
+                .mapNotNull { chunk ->
+                    val pieces = chunk.split("=", limit = 2)
+                    if (pieces.size == 2 && pieces[0].trim() == "n") pieces[1].trim() else null
+                }
+                .firstOrNull()
     }
 }

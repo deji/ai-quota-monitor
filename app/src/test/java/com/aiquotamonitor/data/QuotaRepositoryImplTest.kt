@@ -6,6 +6,7 @@ import com.aiquotamonitor.data.local.SeedData
 import com.aiquotamonitor.data.remote.CollectorAuth
 import com.aiquotamonitor.data.remote.CollectorPath
 import com.aiquotamonitor.data.remote.GistRelayClient
+import com.aiquotamonitor.data.remote.RequestSigner
 import com.aiquotamonitor.data.remote.TailscaleApiClient
 import com.aiquotamonitor.data.repository.ConnectionState
 import com.aiquotamonitor.data.repository.QuotaRepositoryImpl
@@ -26,6 +27,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -2042,5 +2049,116 @@ class QuotaRepositoryImplTest {
         assertTrue(probe.isSuccess)
         assertEquals("http://10.0.0.5:8741", repository.settingsFlow.value.lanUrl)
         assertEquals(CollectorPath.TAILSCALE, store.getLastGoodCollectorPath())
+    }
+
+    // ---- LAN response authentication & fallback (Issue #29) ----
+
+    private fun stubCollectorClient(
+        bodyBytes: ByteArray,
+        responseSignature: String? = null,
+        onRequest: (okhttp3.Request) -> Unit = {}
+    ): OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val request = chain.request()
+            onRequest(request)
+            val builder = Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(bodyBytes.toResponseBody("application/json".toMediaType()))
+            if (responseSignature != null) {
+                builder.header(RequestSigner.RESPONSE_HEADER_NAME, responseSignature)
+            }
+            builder.build()
+        }
+        .build()
+
+    private fun realLanClient(lanClient: OkHttpClient, bearerClient: OkHttpClient): TailscaleApiClient =
+        TailscaleApiClient(
+            bearerClient = bearerClient,
+            lanClient = lanClient,
+            json = Json { ignoreUnknownKeys = true },
+            clockMillis = { 1_700_000_000_000L },
+            nonceGenerator = { "00112233445566778899aabbccddeeff" }
+        )
+
+    @Test
+    fun testUnsignedLanResponseRejectedBeforeParsingAndFallsBackToTailscale() = runTest {
+        val json = Json { ignoreUnknownKeys = true }
+        val forged = SeedData.createSeedSnapshot().copy(host = "forged-lan")
+        val trusted = SeedData.createSeedSnapshot().copy(host = "trusted-tailscale")
+        val forgedBody = json.encodeToString(QuotaSnapshot.serializer(), forged).toByteArray(Charsets.UTF_8)
+        val trustedBody = json.encodeToString(QuotaSnapshot.serializer(), trusted).toByteArray(Charsets.UTF_8)
+        val lanPaths = mutableListOf<String>()
+        val bearerPaths = mutableListOf<String>()
+
+        val lanClient = stubCollectorClient(forgedBody) { lanPaths += it.url.encodedPath }
+        val bearerClient = stubCollectorClient(trustedBody) { bearerPaths += it.url.encodedPath }
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = realLanClient(lanClient, bearerClient),
+            gistClient = FakeGistClient()
+        )
+        preferencesStore.saveLastGoodCollectorPath(CollectorPath.LAN)
+        repository.updateSettings(dualCollectorSettings())
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        assertEquals("trusted-tailscale", result.getOrNull()?.host)
+        assertEquals("trusted-tailscale", repository.snapshotFlow.value.host)
+        assertEquals(ConnectionState.TAILSCALE_LIVE, repository.connectionStateFlow.value)
+        assertEquals(listOf("/v1/quota/refresh"), lanPaths)
+        assertEquals(listOf("/v1/quota/refresh"), bearerPaths)
+        assertNull(repository.syncErrorFlow.value)
+    }
+
+    @Test
+    fun testBodyTamperedLanResponseRejectedBeforeParsingAndFallsBackToGist() = runTest {
+        val json = Json { ignoreUnknownKeys = true }
+        val original = SeedData.createSeedSnapshot().copy(host = "original-lan")
+        val forged = SeedData.createSeedSnapshot().copy(host = "forged-lan")
+        val trustedGist = SeedData.createSeedSnapshot().copy(host = "trusted-gist")
+        val originalBody = json.encodeToString(QuotaSnapshot.serializer(), original).toByteArray(Charsets.UTF_8)
+        val forgedBody = json.encodeToString(QuotaSnapshot.serializer(), forged).toByteArray(Charsets.UTF_8)
+        val signatureOverOriginal = RequestSigner.computeResponseSignature(
+            token = "test_token",
+            nonceHex = "00112233445566778899aabbccddeeff",
+            statusCode = 200,
+            bodyBytes = originalBody
+        )
+        val lanClient = stubCollectorClient(forgedBody, signatureOverOriginal)
+        val failingBearerClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(503)
+                    .message("Unavailable")
+                    .body("{}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val repository = QuotaRepositoryImpl(
+            preferencesStore = preferencesStore,
+            tailscaleClient = realLanClient(lanClient, failingBearerClient),
+            gistClient = FakeGistClient(mockSnapshot = trustedGist)
+        )
+        preferencesStore.saveLastGoodCollectorPath(CollectorPath.LAN)
+        repository.updateSettings(
+            dualCollectorSettings().copy(
+                gistId = "gist_abc123",
+                gistAesKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+        )
+
+        val result = repository.refresh(forceTailscale = false, isManual = true)
+
+        assertTrue(result.isSuccess)
+        assertEquals("trusted-gist", result.getOrNull()?.host)
+        assertEquals("trusted-gist", repository.snapshotFlow.value.host)
+        assertEquals(ConnectionState.CLOUD_RELAY_SYNCED, repository.connectionStateFlow.value)
+        assertNull(repository.syncErrorFlow.value)
     }
 }

@@ -22,7 +22,10 @@ data class CollectorCandidate(
  * last path that worked is attempted first, which keeps refreshes off a dead Tailscale
  * interface while at home; otherwise Tailscale is tried before the LAN. Both paths use
  * `settings.tailscaleToken` as the shared secret, but only the Tailscale path sends it
- * as a bearer token — the LAN path signs each request instead.
+ * as a bearer token — the LAN path signs each request and verifies the collector's
+ * `X-AQM-Response-Signature` response. A missing, invalid, or body-mismatched LAN
+ * response signature raises `IOException`, so `QuotaRepositoryImpl` treats that LAN
+ * attempt as unreachable and falls through to Tailscale or the Gist relay.
  */
 object CollectorEndpointSelector {
 

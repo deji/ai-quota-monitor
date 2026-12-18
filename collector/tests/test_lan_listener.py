@@ -26,9 +26,12 @@ from collector.config import (
     trusted_network_entries,
 )
 from collector.server import (
+    RESPONSE_SIGNATURE_HEADER,
     QuotaHTTPServer,
     RequestSignatureVerifier,
+    _extract_request_nonce,
     compute_request_signature,
+    compute_response_signature,
 )
 import collector.server as server_module
 from collector.storage import QuotaStorage
@@ -38,6 +41,10 @@ CONTRACT_T = 1700000000
 CONTRACT_NONCE = "00112233445566778899aabbccddeeff"
 # Shared with the Android test suite: key "test-token-0000", "GET", "/v1/quota".
 CONTRACT_HEX = "cdf107c8de97ba1ded8fa4808491e004f4f40991c84463876f6fa293eae1aa38"
+# Shared response vector: nonce, status 200, body b'{"ok":true}'.
+CONTRACT_RESPONSE_STATUS = 200
+CONTRACT_RESPONSE_BODY = b'{"ok":true}'
+CONTRACT_RESPONSE_HEX = "8fe8440ef9df5ec9f9f2ce31be6e506510e49a06a05494ee00c5ed367644294e"
 SNAPSHOT = {"schemaVersion": 1, "providers": {}}
 
 # Synthetic, locally-administered MAC (not a real device) and RFC1918 fixtures.
@@ -415,6 +422,64 @@ class TestRequestSignature(unittest.TestCase):
             )
 
 
+class TestResponseSignature(unittest.TestCase):
+    def test_shared_contract_vector(self):
+        self.assertEqual(
+            compute_response_signature(
+                TOKEN, CONTRACT_NONCE, CONTRACT_RESPONSE_STATUS, CONTRACT_RESPONSE_BODY
+            ),
+            CONTRACT_RESPONSE_HEX,
+        )
+
+    def test_signature_binds_token_nonce_status_and_body(self):
+        base = compute_response_signature(
+            TOKEN, CONTRACT_NONCE, CONTRACT_RESPONSE_STATUS, CONTRACT_RESPONSE_BODY
+        )
+        self.assertNotEqual(
+            base,
+            compute_response_signature(
+                "other-token-0000",
+                CONTRACT_NONCE,
+                CONTRACT_RESPONSE_STATUS,
+                CONTRACT_RESPONSE_BODY,
+            ),
+        )
+        self.assertNotEqual(
+            base,
+            compute_response_signature(
+                TOKEN,
+                "ff" * 16,
+                CONTRACT_RESPONSE_STATUS,
+                CONTRACT_RESPONSE_BODY,
+            ),
+        )
+        self.assertNotEqual(
+            base,
+            compute_response_signature(
+                TOKEN, CONTRACT_NONCE, 201, CONTRACT_RESPONSE_BODY
+            ),
+        )
+        self.assertNotEqual(
+            base,
+            compute_response_signature(
+                TOKEN, CONTRACT_NONCE, CONTRACT_RESPONSE_STATUS, b'{"ok":false}'
+            ),
+        )
+
+    def test_extract_request_nonce_survives_malformed_and_expired_fields(self):
+        nonce = CONTRACT_NONCE
+        for header in (
+            f"t=1,n={nonce},s=short",
+            f"t=abc,n={nonce},s={CONTRACT_HEX}",
+            f"n={nonce},s={CONTRACT_HEX}",
+            f"t=1700000000,n={nonce}",
+            f"n={nonce}",
+        ):
+            self.assertEqual(_extract_request_nonce(header), nonce, msg=header)
+        for header in (None, "", "garbage", "t=1,n=SHORT,s=x", f"t=1,n={nonce}x,s=x"):
+            self.assertEqual(_extract_request_nonce(header), "", msg=repr(header))
+
+
 class _LoopbackLanServer(QuotaHTTPServer):
     """Test seam: `lan_lookup` injects an address directly, bypassing trust.
 
@@ -462,11 +527,22 @@ class _ListenerTestCase(unittest.TestCase):
         return f"http://{server.lan_address}:{lan_server.server_address[1]}"
 
     def signed_headers(self, method, path):
-        t = int(time.time())
-        nonce = secrets.token_hex(16)
-        return {
-            "X-AQM-Signature": _header(t, nonce, method=method, path=path),
-        }
+        return self.signed_headers_for(method, path)[0]
+
+    def signed_headers_for(self, method, path, *, t=None, nonce=None):
+        t = int(time.time()) if t is None else t
+        nonce = secrets.token_hex(16) if nonce is None else nonce
+        return {"X-AQM-Signature": _header(t, nonce, method=method, path=path)}, nonce
+
+    def request_raw(self, url, headers=None, *, method=None, data=None):
+        request = urllib.request.Request(
+            url, data=data, headers=headers or {}, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, response.read(), response.headers
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), exc.headers
 
     def get(self, url, headers=None):
         request = urllib.request.Request(url, headers=headers or {})
@@ -556,6 +632,118 @@ class TestListenerAuthentication(_ListenerTestCase):
             self.assertEqual(status, 200)
             self.assertEqual(data, SNAPSHOT)
         collect.assert_called_once()
+
+
+class TestLanResponseAuth(_ListenerTestCase):
+    def assert_signed_response(self, headers, nonce, status, body):
+        signature = headers.get(RESPONSE_SIGNATURE_HEADER)
+        self.assertIsNotNone(signature, f"Missing {RESPONSE_SIGNATURE_HEADER}")
+        self.assertEqual(
+            compute_response_signature(TOKEN, nonce, status, body), signature
+        )
+
+    def test_lan_200_responses_are_signed(self):
+        server = self.make_server(lambda: "127.0.0.1")
+        server._lan_tick()
+        base = self.lan_base(server)
+
+        with patch("collector.server.collect_all_quotas", return_value=SNAPSHOT):
+            headers, nonce = self.signed_headers_for("GET", "/v1/quota")
+            status, body, response_headers = self.request_raw(base + "/v1/quota", headers)
+            self.assertEqual(status, 200)
+            self.assert_signed_response(response_headers, nonce, status, body)
+
+            headers, nonce = self.signed_headers_for("POST", "/v1/quota/refresh")
+            status, body, response_headers = self.request_raw(
+                base + "/v1/quota/refresh", headers, data=b""
+            )
+            self.assertEqual(status, 200)
+            self.assert_signed_response(response_headers, nonce, status, body)
+
+        headers, nonce = self.signed_headers_for("GET", "/v1/health")
+        status, body, response_headers = self.request_raw(base + "/v1/health", headers)
+        self.assertEqual(status, 200)
+        self.assert_signed_response(response_headers, nonce, status, body)
+
+    def test_lan_401_responses_are_signed_with_available_nonce(self):
+        server = self.make_server(lambda: "127.0.0.1")
+        server._lan_tick()
+        base = self.lan_base(server)
+        url = base + "/v1/quota"
+
+        expired_nonce = secrets.token_hex(16)
+        expired_header = {
+            "X-AQM-Signature": _header(int(time.time()) - 300, expired_nonce)
+        }
+        status, body, response_headers = self.request_raw(url, expired_header)
+        self.assertEqual(status, 401)
+        self.assert_signed_response(response_headers, expired_nonce, status, body)
+
+        wrong_nonce = secrets.token_hex(16)
+        wrong_header = {
+            "X-AQM-Signature": _header(
+                int(time.time()), wrong_nonce, signature="0" * 64
+            )
+        }
+        status, body, response_headers = self.request_raw(url, wrong_header)
+        self.assertEqual(status, 401)
+        self.assert_signed_response(response_headers, wrong_nonce, status, body)
+
+        for headers in ({}, {"X-AQM-Signature": "garbage"}, {"X-AQM-Signature": "t=1,n=SHORT,s=x"}):
+            status, body, response_headers = self.request_raw(url, headers)
+            self.assertEqual(status, 401)
+            self.assert_signed_response(response_headers, "", status, body)
+
+    def test_lan_404_and_400_responses_are_signed(self):
+        server = self.make_server(lambda: "127.0.0.1")
+        server._lan_tick()
+        base = self.lan_base(server)
+
+        headers, nonce = self.signed_headers_for("GET", "/v1/unknown")
+        status, body, response_headers = self.request_raw(
+            base + "/v1/unknown", headers
+        )
+        self.assertEqual(status, 404)
+        self.assert_signed_response(response_headers, nonce, status, body)
+
+        headers, nonce = self.signed_headers_for("POST", "/v1/config/active-hours")
+        headers["Content-Type"] = "application/json"
+        status, body, response_headers = self.request_raw(
+            base + "/v1/config/active-hours", headers, data=b"{"
+        )
+        self.assertEqual(status, 400)
+        self.assert_signed_response(response_headers, nonce, status, body)
+
+    def test_lan_501_unsupported_method_error_response_is_signed(self):
+        server = self.make_server(lambda: "127.0.0.1")
+        server._lan_tick()
+        base = self.lan_base(server)
+
+        headers, nonce = self.signed_headers_for("DELETE", "/v1/quota")
+        status, body, response_headers = self.request_raw(
+            base + "/v1/quota", headers, method="DELETE"
+        )
+        self.assertEqual(status, 501)
+        self.assert_signed_response(response_headers, nonce, status, body)
+        self.assertIn(b"error", body)
+
+    def test_primary_bearer_responses_do_not_emit_response_signature(self):
+        server = self.make_server(lambda: "127.0.0.1")
+        server._lan_tick()
+        primary = f"http://127.0.0.1:{server.port}"
+        with patch("collector.server.collect_all_quotas", return_value=SNAPSHOT):
+            status, body, response_headers = self.request_raw(
+                primary + "/v1/quota", {"Authorization": f"Bearer {TOKEN}"}
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNone(response_headers.get(RESPONSE_SIGNATURE_HEADER))
+
+            headers, _ = self.signed_headers_for("GET", "/v1/quota")
+            status, body, response_headers = self.request_raw(
+                primary + "/v1/quota", headers
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNone(response_headers.get(RESPONSE_SIGNATURE_HEADER))
 
 
 class TestLanWatcher(_ListenerTestCase):
