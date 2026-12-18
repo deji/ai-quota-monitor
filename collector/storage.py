@@ -2,6 +2,7 @@
 import datetime
 import os
 import sqlite3
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from collector.pace import (
@@ -25,6 +26,7 @@ class QuotaStorage:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or DEFAULT_DB_PATH
         self._memory_conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.RLock()
 
         if self.db_path == ":memory:":
             self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -44,26 +46,27 @@ class QuotaStorage:
         return conn
 
     def _init_db(self) -> None:
-        with self._get_connection() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS readings (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    captured_at TEXT NOT NULL,
-                    bucket_id TEXT NOT NULL,
-                    remaining_percent REAL NOT NULL,
-                    used_percent REAL NOT NULL,
-                    window_duration_hours REAL,
-                    resets_at TEXT
-                );
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_readings_bucket_captured ON readings(bucket_id, captured_at);"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_readings_captured ON readings(captured_at);"
-            )
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS readings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        captured_at TEXT NOT NULL,
+                        bucket_id TEXT NOT NULL,
+                        remaining_percent REAL NOT NULL,
+                        used_percent REAL NOT NULL,
+                        window_duration_hours REAL,
+                        resets_at TEXT
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_readings_bucket_captured ON readings(bucket_id, captured_at);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_readings_captured ON readings(captured_at);"
+                )
 
         if self.db_path != ":memory:" and os.path.exists(self.db_path):
             try:
@@ -96,15 +99,16 @@ class QuotaStorage:
                 r.get("resetsAt"),
             ))
 
-        with self._get_connection() as conn:
-            conn.executemany(
-                """
-                INSERT INTO readings (
-                    captured_at, bucket_id, remaining_percent, used_percent, window_duration_hours, resets_at
-                ) VALUES (?, ?, ?, ?, ?, ?);
-                """,
-                rows,
-            )
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO readings (
+                        captured_at, bucket_id, remaining_percent, used_percent, window_duration_hours, resets_at
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    rows,
+                )
 
     def get_burn_rate_and_projection(
         self,
@@ -139,18 +143,19 @@ class QuotaStorage:
         delta_used: Optional[float] = None
         delta_hours: Optional[float] = None
 
-        with self._get_connection() as conn:
-            cur = conn.execute(
-                """
-                SELECT captured_at, used_percent
-                FROM readings
-                WHERE bucket_id = ? AND captured_at < ?
-                ORDER BY captured_at DESC
-                LIMIT 20;
-                """,
-                (bucket_id, captured_at_str),
-            )
-            rows = cur.fetchall()
+        with self._lock:
+            with self._get_connection() as conn:
+                cur = conn.execute(
+                    """
+                    SELECT captured_at, used_percent
+                    FROM readings
+                    WHERE bucket_id = ? AND captured_at < ?
+                    ORDER BY captured_at DESC
+                    LIMIT 20;
+                    """,
+                    (bucket_id, captured_at_str),
+                )
+                rows = cur.fetchall()
 
         if rows:
             # Pick a prior reading with suitable delta (ideally >= 0.05h / 3m)
@@ -246,17 +251,18 @@ class QuotaStorage:
         earliest_start = min(start for _, start, _, _ in window_specs)
         query_start = _format_iso(earliest_start - datetime.timedelta(days=7))
 
-        with self._get_connection() as conn:
-            cur = conn.execute(
-                """
-                SELECT captured_at, bucket_id, remaining_percent, used_percent, resets_at
-                FROM readings
-                WHERE captured_at >= ?
-                ORDER BY captured_at ASC, bucket_id ASC;
-                """,
-                (query_start,),
-            )
-            rows = cur.fetchall()
+        with self._lock:
+            with self._get_connection() as conn:
+                cur = conn.execute(
+                    """
+                    SELECT captured_at, bucket_id, remaining_percent, used_percent, resets_at
+                    FROM readings
+                    WHERE captured_at >= ?
+                    ORDER BY captured_at ASC, bucket_id ASC;
+                    """,
+                    (query_start,),
+                )
+                rows = cur.fetchall()
 
         previous: Dict[str, Tuple[float, Optional[datetime.datetime]]] = {}
 
@@ -319,34 +325,35 @@ class QuotaStorage:
 
     def get_history(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Retrieve recent historical snapshots grouped by capturedAt."""
-        with self._get_connection() as conn:
-            # Get distinct recent captured_at timestamps
-            cur = conn.execute(
-                """
-                SELECT DISTINCT captured_at
-                FROM readings
-                ORDER BY captured_at DESC
-                LIMIT ?;
-                """,
-                (limit,),
-            )
-            timestamps = [row["captured_at"] for row in cur.fetchall()]
+        with self._lock:
+            with self._get_connection() as conn:
+                # Get distinct recent captured_at timestamps
+                cur = conn.execute(
+                    """
+                    SELECT DISTINCT captured_at
+                    FROM readings
+                    ORDER BY captured_at DESC
+                    LIMIT ?;
+                    """,
+                    (limit,),
+                )
+                timestamps = [row["captured_at"] for row in cur.fetchall()]
 
-            if not timestamps:
-                return []
+                if not timestamps:
+                    return []
 
-            # Retrieve readings for these timestamps
-            placeholders = ",".join("?" for _ in timestamps)
-            cur = conn.execute(
-                f"""
-                SELECT captured_at, bucket_id, remaining_percent
-                FROM readings
-                WHERE captured_at IN ({placeholders})
-                ORDER BY captured_at ASC;
-                """,
-                timestamps,
-            )
-            all_rows = cur.fetchall()
+                # Retrieve readings for these timestamps
+                placeholders = ",".join("?" for _ in timestamps)
+                cur = conn.execute(
+                    f"""
+                    SELECT captured_at, bucket_id, remaining_percent
+                    FROM readings
+                    WHERE captured_at IN ({placeholders})
+                    ORDER BY captured_at ASC;
+                    """,
+                    timestamps,
+                )
+                all_rows = cur.fetchall()
 
         history_map: Dict[str, Dict[str, float]] = {}
         for row in all_rows:
