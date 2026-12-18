@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from collector.config import (
     NetworkFingerprint,
@@ -165,6 +165,78 @@ class _SharedHandlerState:
         self.signature_verifier = signature_verifier
         self.server_start_time = time.time()
         self.cached_snapshot: Optional[Dict[str, Any]] = None
+        self.refresh_sequence = 0
+        self.applied_sequence = 0
+        self._relay_cond = threading.Condition()
+        self._relay_pending: Optional[Tuple[int, Dict[str, Any], str, str]] = None
+        self._relay_enqueued_seq = 0
+        self._relay_stopped = False
+        self._relay_thread: Optional[threading.Thread] = None
+
+    def schedule_relay_publish(
+        self,
+        snapshot: Dict[str, Any],
+        sequence: Optional[int] = None,
+    ) -> None:
+        """Queue a snapshot for monotonic, coalescing background Gist publishing.
+
+        Uses a single daemon worker so rapid refreshes coalesce to the newest
+        snapshot (no thread pile-up) and an older snapshot can never overwrite a
+        newer Gist, while never blocking HTTP or background poll callers.
+        """
+        with self.lock:
+            relay_key_hex = self.config.get("relayKeyHex")
+            gist_id = self.config.get("gistId")
+        if not relay_key_hex or not gist_id:
+            return
+
+        with self._relay_cond:
+            if self._relay_stopped:
+                return
+            if sequence is None:
+                seq = self._relay_enqueued_seq + 1
+            else:
+                if sequence <= self._relay_enqueued_seq:
+                    return
+                seq = sequence
+            self._relay_enqueued_seq = seq
+            self._relay_pending = (seq, snapshot, relay_key_hex, gist_id)
+            if self._relay_thread is None or not self._relay_thread.is_alive():
+                self._relay_thread = threading.Thread(
+                    target=self._relay_worker,
+                    daemon=True,
+                    name="relay-publish",
+                )
+                self._relay_thread.start()
+            self._relay_cond.notify()
+
+    def _relay_worker(self) -> None:
+        while True:
+            with self._relay_cond:
+                while self._relay_pending is None and not self._relay_stopped:
+                    self._relay_cond.wait()
+                if self._relay_stopped:
+                    return
+                item = self._relay_pending
+                self._relay_pending = None
+            if item is None:
+                continue
+            _, snapshot, relay_key_hex, gist_id = item
+            try:
+                plaintext = json.dumps(snapshot).encode("utf-8")
+                envelope = encrypt_snapshot(plaintext, relay_key_hex, snapshot.get("capturedAt"))
+                publish_to_gist(envelope, gist_id=gist_id)
+            except Exception as e:
+                logger.warning("Failed to publish relay snapshot: %s", type(e).__name__)
+
+    def stop_relay_worker(self) -> None:
+        with self._relay_cond:
+            self._relay_stopped = True
+            self._relay_pending = None
+            self._relay_cond.notify_all()
+            thread = self._relay_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
 
 
 class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
@@ -242,7 +314,10 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/v1/quota":
             state = self.shared_state
-            snapshot = state.cached_snapshot if state is not None else None
+            snapshot = None
+            if state is not None:
+                with state.lock:
+                    snapshot = state.cached_snapshot
             if snapshot is None:
                 snapshot = self._refresh_quota(publish_relay=False, manual_refresh=False, force_prime=False)
             self._send_json_response(200, snapshot)
@@ -334,46 +409,61 @@ class ScrubbedHTTPHandler(BaseHTTPRequestHandler):
         except Exception as e:
             logger.warning("Failed to persist updated active hours to config: %s", type(e).__name__)
 
+    def _schedule_relay_publish(self, snapshot: Dict[str, Any], sequence: Optional[int] = None) -> None:
+        state = self.shared_state
+        if state is not None:
+            state.schedule_relay_publish(snapshot, sequence=sequence)
+
     def _refresh_quota(
         self,
         publish_relay: bool = True,
         manual_refresh: bool = False,
         force_prime: bool = False,
     ) -> Dict[str, Any]:
-        """Collect fresh quota and optionally publish encrypted snapshot to Gist."""
-        lock = getattr(self, "lock", None)
+        """Collect fresh quota without holding state locks, then publish asynchronously."""
+        state = self.shared_state
+        lock = state.lock if state is not None else getattr(self, "lock", None)
         if lock is not None:
             with lock:
-                return self._refresh_quota_locked(publish_relay, manual_refresh, force_prime)
-        return self._refresh_quota_locked(publish_relay, manual_refresh, force_prime)
+                active_hours_start = self.config.get("activeHoursStart", "08:00")
+                active_hours_end = self.config.get("activeHoursEnd", "22:00")
+                prior_snapshot = state.cached_snapshot if state is not None else None
+                if state is not None:
+                    state.refresh_sequence += 1
+                    sequence = state.refresh_sequence
+                else:
+                    sequence = 0
+        else:
+            active_hours_start = self.config.get("activeHoursStart", "08:00")
+            active_hours_end = self.config.get("activeHoursEnd", "22:00")
+            prior_snapshot = state.cached_snapshot if state is not None else None
+            if state is not None:
+                state.refresh_sequence += 1
+                sequence = state.refresh_sequence
+            else:
+                sequence = 0
 
-    def _refresh_quota_locked(
-        self,
-        publish_relay: bool = True,
-        manual_refresh: bool = False,
-        force_prime: bool = False,
-    ) -> Dict[str, Any]:
-        snapshot = collect_all_quotas(
-            storage=self.storage,
-            force_prime=force_prime,
-            manual_refresh=manual_refresh,
-            active_hours_start=self.config.get("activeHoursStart", "08:00"),
-            active_hours_end=self.config.get("activeHoursEnd", "22:00"),
-        )
+        collect_kwargs: Dict[str, Any] = {
+            "storage": self.storage,
+            "force_prime": force_prime,
+            "manual_refresh": manual_refresh,
+            "active_hours_start": active_hours_start,
+            "active_hours_end": active_hours_end,
+        }
+        if manual_refresh:
+            collect_kwargs["cached_snapshot"] = prior_snapshot
+        snapshot = collect_all_quotas(**collect_kwargs)
 
-        relay_key_hex = self.config.get("relayKeyHex")
-        gist_id = self.config.get("gistId")
-        if publish_relay and relay_key_hex and gist_id:
-            try:
-                plaintext = json.dumps(snapshot).encode("utf-8")
-                envelope = encrypt_snapshot(plaintext, relay_key_hex, snapshot.get("capturedAt"))
-                publish_to_gist(envelope, gist_id=gist_id)
-            except Exception as e:
-                logger.warning("Failed to publish relay snapshot: %s", type(e).__name__)
-
-        state = self.shared_state
+        applied = True
         if state is not None:
-            state.cached_snapshot = snapshot
+            with state.lock:
+                if sequence > state.applied_sequence:
+                    state.cached_snapshot = snapshot
+                    state.applied_sequence = sequence
+                else:
+                    applied = False
+        if publish_relay and applied:
+            self._schedule_relay_publish(snapshot, sequence=sequence if state is not None else None)
         return snapshot
 
 
@@ -590,23 +680,26 @@ class QuotaHTTPServer:
                 break
             try:
                 with self.lock:
-                    snapshot = collect_all_quotas(
-                        storage=self.storage,
-                        force_prime=False,
-                        manual_refresh=False,
-                        active_hours_start=self.config.get("activeHoursStart", "08:00"),
-                        active_hours_end=self.config.get("activeHoursEnd", "22:00"),
-                    )
-                    relay_key_hex = self.config.get("relayKeyHex")
-                    gist_id = self.config.get("gistId")
-                    if relay_key_hex and gist_id:
-                        try:
-                            plaintext = json.dumps(snapshot).encode("utf-8")
-                            envelope = encrypt_snapshot(plaintext, relay_key_hex, snapshot.get("capturedAt"))
-                            publish_to_gist(envelope, gist_id=gist_id)
-                        except Exception as e:
-                            logger.warning("Failed to publish relay snapshot in background loop: %s", type(e).__name__)
-                    self._state.cached_snapshot = snapshot
+                    active_hours_start = self.config.get("activeHoursStart", "08:00")
+                    active_hours_end = self.config.get("activeHoursEnd", "22:00")
+                    self._state.refresh_sequence += 1
+                    sequence = self._state.refresh_sequence
+                snapshot = collect_all_quotas(
+                    storage=self.storage,
+                    force_prime=False,
+                    manual_refresh=False,
+                    active_hours_start=active_hours_start,
+                    active_hours_end=active_hours_end,
+                )
+                with self.lock:
+                    if sequence > self._state.applied_sequence:
+                        self._state.cached_snapshot = snapshot
+                        self._state.applied_sequence = sequence
+                        applied = True
+                    else:
+                        applied = False
+                if applied:
+                    self._state.schedule_relay_publish(snapshot, sequence=sequence)
             except Exception as e:
                 logger.warning("Background poll error: %s", type(e).__name__)
 
@@ -646,6 +739,7 @@ class QuotaHTTPServer:
     def shutdown(self) -> None:
         """Stop server, close the LAN listener, signal threads, and release ports."""
         self._stop_event.set()
+        self._state.stop_relay_worker()
         self._close_lan_listener()
         self.server.shutdown()
         self.server.server_close()

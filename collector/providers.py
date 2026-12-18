@@ -1,4 +1,5 @@
 """Defensive quota collectors and parsers for agy, opencode go, grok, and claude providers."""
+import concurrent.futures
 import datetime
 import json
 import math
@@ -6,9 +7,10 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from collector.pace import (
     calculate_elapsed_percent,
@@ -23,6 +25,14 @@ DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
 DEFAULT_OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 DEFAULT_CLAUDE_T3_CACHE = os.path.expanduser("~/.t3/caches/claudeAgent.json")
 CLAUDE_CACHE_STALE_SECONDS = 30 * 60
+# Manual refresh budget per provider, comfortably inside Android's 10s read timeout.
+MANUAL_REFRESH_PROVIDER_TIMEOUT_SECONDS = 5.0
+_TIMEOUT_PROVIDER_ERRORS = frozenset({
+    "timeout",
+    "agy timed out",
+    "opencode timed out",
+    "usage_command_timeout",
+})
 
 
 class AgyProvider:
@@ -33,16 +43,21 @@ class AgyProvider:
             DEFAULT_AGY_BIN if os.path.exists(DEFAULT_AGY_BIN) else None
         )
 
-    def collect(self, timeout: int = 60) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def collect(self, timeout: float = 60) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Run agy CLI and return raw parsed output dict or error string."""
         if not self.bin_path or not os.path.exists(self.bin_path):
             return None, "agy binary not found"
 
         env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
-        cmd = [self.bin_path, "-p", "/usage", "--output-format", "json", "--print-timeout", "20s"]
+        print_timeout = "20s" if timeout >= 20 else f"{max(1, int(math.ceil(timeout)))}s"
+        cmd = [self.bin_path, "-p", "/usage", "--output-format", "json", "--print-timeout", print_timeout]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
             if proc.returncode != 0:
+                # Pattern-match timeout stderr only; never log or return raw stderr.
+                stderr_lower = (proc.stderr or "").lower()
+                if "timed out" in stderr_lower or "timeout" in stderr_lower:
+                    return None, "agy timed out"
                 return None, f"agy returned exit code {proc.returncode}"
             data = json.loads(proc.stdout)
             return data, None
@@ -173,7 +188,7 @@ class OpencodeGoProvider:
 
         return os.environ.get("OPENCODE_API_KEY")
 
-    def collect(self, timeout: int = 20) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def collect(self, timeout: float = 20) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Fetch usage from opencode API."""
         key = self._get_api_key()
         if not key:
@@ -193,6 +208,12 @@ class OpencodeGoProvider:
                 return data, None
         except urllib.error.HTTPError as e:
             return None, f"HTTP {e.code}"
+        except TimeoutError:
+            return None, "opencode timed out"
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, TimeoutError):
+                return None, "opencode timed out"
+            return None, f"OpenCode request error: {type(e).__name__}"
         except Exception as e:
             return None, f"OpenCode request error: {type(e).__name__}"
 
@@ -265,7 +286,7 @@ class GrokProvider:
     def __init__(self, grok_bin: Optional[str] = None):
         self.grok_bin = grok_bin
 
-    def collect(self, timeout: int = 60) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def collect(self, timeout: float = 60) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Run `grok usage --json` and return its parsed JSON object or a sanitized status."""
         bin_path = resolve_grok_bin(self.grok_bin)
         if not bin_path or not os.path.exists(bin_path):
@@ -581,6 +602,26 @@ def normalize_bucket(
     return normalized
 
 
+_PRE_NORMALIZED_BUCKET_FIELDS = (
+    "elapsedPercent",
+    "paceDeltaPercent",
+    "burnRatePerHour",
+    "projectedRemainingAtReset",
+    "status",
+)
+
+
+def _preserve_or_normalize_bucket(
+    bucket: Dict[str, Any],
+    captured_at: str,
+    storage: Optional[QuotaStorage],
+) -> Dict[str, Any]:
+    """Preserve already-normalized cached buckets verbatim so stale fallback does not corrupt burn/status."""
+    if all(field in bucket for field in _PRE_NORMALIZED_BUCKET_FIELDS):
+        return dict(bucket)
+    return normalize_bucket(bucket, captured_at, storage)
+
+
 def assemble_snapshot(
     agy_buckets: List[Dict[str, Any]],
     opencode_buckets: List[Dict[str, Any]],
@@ -592,17 +633,31 @@ def assemble_snapshot(
     errors: Optional[Dict[str, str]] = None,
     claude_buckets: Optional[List[Dict[str, Any]]] = None,
     claude_checked_at: Optional[str] = None,
+    pre_normalized_providers: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """Assemble normalized v1 Quota Snapshot from provider buckets."""
     timestamp = captured_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     host = "collector"
     errs = errors or {}
+    pre_norm = pre_normalized_providers or set()
 
-    # Normalize buckets per provider
-    norm_agy = [normalize_bucket(b, timestamp, storage) for b in agy_buckets]
-    norm_oc = [normalize_bucket(b, timestamp, storage) for b in opencode_buckets]
-    norm_grok = [normalize_bucket(b, timestamp, storage) for b in grok_buckets]
-    norm_claude = [normalize_bucket(b, timestamp, storage) for b in (claude_buckets or [])]
+    # Normalize fresh buckets; preserve already-normalized cached buckets on stale fallback.
+    norm_agy = [
+        _preserve_or_normalize_bucket(b, timestamp, storage) if "agy" in pre_norm else normalize_bucket(b, timestamp, storage)
+        for b in agy_buckets
+    ]
+    norm_oc = [
+        _preserve_or_normalize_bucket(b, timestamp, storage) if "opencode_go" in pre_norm else normalize_bucket(b, timestamp, storage)
+        for b in opencode_buckets
+    ]
+    norm_grok = [
+        _preserve_or_normalize_bucket(b, timestamp, storage) if "grok" in pre_norm else normalize_bucket(b, timestamp, storage)
+        for b in grok_buckets
+    ]
+    norm_claude = [
+        _preserve_or_normalize_bucket(b, timestamp, storage) if "claude" in pre_norm else normalize_bucket(b, timestamp, storage)
+        for b in (claude_buckets or [])
+    ]
 
     # Map bucket IDs for role lookups
     all_buckets_map = {b["id"]: b for b in (norm_agy + norm_oc + norm_grok + norm_claude)}
@@ -744,28 +799,125 @@ def collect_all_quotas(
     grok_auth_path: Optional[str] = None,
     tz: Optional[datetime.tzinfo] = None,
     claude_cache_path: Optional[str] = None,
+    cached_snapshot: Optional[Dict[str, Any]] = None,
+    manual_refresh_timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Orchestrate quota collection from all providers, record to SQLite, and assemble snapshot."""
-    # 1. Smart prime Grok if needed
-    prime_info = evaluate_smart_prime(
-        auth_path=grok_auth_path,
-        active_hours_start=active_hours_start,
-        active_hours_end=active_hours_end,
-        force=force_prime,
-        manual_refresh=manual_refresh,
-        tz=tz,
+    """Orchestrate concurrent provider collection, record fresh readings, and assemble snapshot."""
+    budget = (
+        manual_refresh_timeout
+        if manual_refresh_timeout is not None
+        else MANUAL_REFRESH_PROVIDER_TIMEOUT_SECONDS
     )
 
-    # 2. Collect from providers
     agy_prov = AgyProvider()
     oc_prov = OpencodeGoProvider()
     grok_prov = GrokProvider()
     claude_prov = ClaudeProvider(cache_path=claude_cache_path)
 
-    agy_raw, agy_err = agy_prov.collect()
-    oc_raw, oc_err = oc_prov.collect()
-    grok_raw, grok_err = grok_prov.collect()
-    claude_raw, claude_err = claude_prov.collect()
+    timeout_kwargs: Dict[str, Any] = {"timeout": budget} if manual_refresh else {}
+
+    def _collect_agy():
+        return agy_prov.collect(**timeout_kwargs)
+
+    def _collect_opencode():
+        return oc_prov.collect(**timeout_kwargs)
+
+    def _collect_grok():
+        started = time.monotonic()
+        prime = evaluate_smart_prime(
+            auth_path=grok_auth_path,
+            active_hours_start=active_hours_start,
+            active_hours_end=active_hours_end,
+            force=force_prime,
+            manual_refresh=manual_refresh,
+            tz=tz,
+            **timeout_kwargs,
+        )
+        if (
+            manual_refresh
+            and isinstance(prime, dict)
+            and prime.get("reason") == "prime_subprocess_timeout"
+        ):
+            # Never double-spend the manual budget on a second Grok subprocess.
+            return prime, None, "usage_command_timeout"
+        if manual_refresh:
+            remaining_budget = max(0.1, budget - (time.monotonic() - started))
+            raw, err = grok_prov.collect(timeout=remaining_budget)
+        else:
+            raw, err = grok_prov.collect()
+        return prime, raw, err
+
+    def _collect_claude():
+        return claude_prov.collect()
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    futures = {
+        "agy": executor.submit(_collect_agy),
+        "opencode_go": executor.submit(_collect_opencode),
+        "grok": executor.submit(_collect_grok),
+        "claude": executor.submit(_collect_claude),
+    }
+    results: Dict[str, Any] = {}
+    try:
+        if manual_refresh:
+            concurrent.futures.wait(futures.values(), timeout=budget)
+        else:
+            concurrent.futures.wait(futures.values())
+        for name, fut in futures.items():
+            if not fut.done():
+                results[name] = None
+                continue
+            try:
+                results[name] = fut.result()
+            except Exception:
+                results[name] = None
+    finally:
+        # Never block on a hung worker during a bounded manual refresh: `with`
+        # ThreadPoolExecutor would join every thread on __exit__.
+        executor.shutdown(wait=not manual_refresh, cancel_futures=manual_refresh)
+
+    def _fallback_prime_info() -> Dict[str, Any]:
+        if isinstance(cached_snapshot, dict):
+            candidate = cached_snapshot.get("smartPrime")
+            if isinstance(candidate, dict):
+                return dict(candidate)
+        return {
+            "policy": "active_hours_or_manual",
+            "activeHoursStart": active_hours_start,
+            "activeHoursEnd": active_hours_end,
+            "grokTokenExpiresAt": None,
+            "grokTokenRemainingSeconds": 0,
+            "lastPrimedAt": None,
+            "signInRequired": False,
+            "reason": "prime_subprocess_timeout",
+        }
+
+    agy_result = results.get("agy")
+    if agy_result is None:
+        agy_raw, agy_err = None, "timeout"
+    else:
+        agy_raw, agy_err = agy_result
+
+    oc_result = results.get("opencode_go")
+    if oc_result is None:
+        oc_raw, oc_err = None, "timeout"
+    else:
+        oc_raw, oc_err = oc_result
+
+    grok_result = results.get("grok")
+    if grok_result is None:
+        prime_info = _fallback_prime_info()
+        grok_raw, grok_err = None, "timeout"
+    else:
+        prime_info, grok_raw, grok_err = grok_result
+        if not isinstance(prime_info, dict):
+            prime_info = _fallback_prime_info()
+
+    claude_result = results.get("claude")
+    if claude_result is None:
+        claude_raw, claude_err = None, "timeout"
+    else:
+        claude_raw, claude_err = claude_result
 
     now_dt = datetime.datetime.now(datetime.timezone.utc)
     now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -796,8 +948,57 @@ def collect_all_quotas(
         errors["claude"] = "stale"
         claude_stale = True
 
-    # Record readings in storage if available (never record stale Claude values)
-    all_raw_buckets = agy_b + oc_b + grok_b + ([] if claude_stale else claude_b)
+    def _cached_provider(provider_id: str) -> Optional[Dict[str, Any]]:
+        if not isinstance(cached_snapshot, dict):
+            return None
+        providers = cached_snapshot.get("providers")
+        if not isinstance(providers, list):
+            return None
+        for provider in providers:
+            if isinstance(provider, dict) and provider.get("id") == provider_id:
+                return provider
+        return None
+
+    def _cached_buckets(provider: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not isinstance(provider, dict):
+            return []
+        buckets = provider.get("buckets")
+        if not isinstance(buckets, list):
+            return []
+        return [dict(bucket) for bucket in buckets if isinstance(bucket, dict)]
+
+    stale_fallback_ids = set()
+    if manual_refresh:
+        for provider_id in ("agy", "opencode_go", "grok", "claude"):
+            if errors.get(provider_id) not in _TIMEOUT_PROVIDER_ERRORS:
+                continue
+            cached_provider = _cached_provider(provider_id)
+            cached_buckets = _cached_buckets(cached_provider)
+            if not cached_buckets:
+                continue
+            stale_fallback_ids.add(provider_id)
+            errors[provider_id] = "stale"
+            if provider_id == "agy":
+                agy_b = cached_buckets
+            elif provider_id == "opencode_go":
+                oc_b = cached_buckets
+            elif provider_id == "grok":
+                grok_b = cached_buckets
+            elif provider_id == "claude":
+                claude_b = cached_buckets
+                if isinstance(cached_provider, dict) and cached_provider.get("sourceCheckedAt") is not None:
+                    claude_checked_at = cached_provider.get("sourceCheckedAt")
+
+    # Record fresh readings only (never stale Claude or stale timeout fallbacks).
+    all_raw_buckets = []
+    if "agy" not in stale_fallback_ids:
+        all_raw_buckets += agy_b
+    if "opencode_go" not in stale_fallback_ids:
+        all_raw_buckets += oc_b
+    if "grok" not in stale_fallback_ids:
+        all_raw_buckets += grok_b
+    if "claude" not in stale_fallback_ids and not claude_stale:
+        all_raw_buckets += claude_b
     if storage and all_raw_buckets:
         storage.record_readings(all_raw_buckets, captured_at=now_str)
 
@@ -812,6 +1013,7 @@ def collect_all_quotas(
         errors=errors,
         claude_buckets=claude_b,
         claude_checked_at=claude_checked_at,
+        pre_normalized_providers=stale_fallback_ids,
     )
 
     return snapshot
