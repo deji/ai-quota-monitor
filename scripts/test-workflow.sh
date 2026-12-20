@@ -50,26 +50,23 @@ OWNER_LOGIN=$(conf_get OWNER_LOGIN "")
 OWNER_DISPLAY=$(conf_get OWNER_DISPLAY "Deji")
 [ -n "$OWNER_DISPLAY" ] || OWNER_DISPLAY="Deji"
 STUB_LOGIN="${OWNER_LOGIN:-deji}"
+export STUB_LOGIN
 STUB_ACCOUNT_ID="4242"
 OWNER_EMAIL="${STUB_ACCOUNT_ID}+${STUB_LOGIN}@users.noreply.github.com"
 WRONG_LOGIN="not-the-owner"
 
 # Nothing about the ambient shell may decide a result below.
 unset AWK_SKIP_ISSUE_REF AWK_SKIP_ATTRIBUTION AWK_REQUIRE_ISSUE_REF 2>/dev/null || true
-unset AQM_SKIP_ISSUE_REF AQM_SKIP_ATTRIBUTION AQM_REQUIRE_ISSUE_REF 2>/dev/null || true
 unset AWK_CO_AUTHOR_NAME AWK_CO_AUTHOR_EMAIL AWK_EXPECTED_OWNER_LOGIN 2>/dev/null || true
-unset AQM_CO_AUTHOR_NAME AQM_CO_AUTHOR_EMAIL AQM_EXPECTED_OWNER_LOGIN 2>/dev/null || true
 unset AWK_UI_EVIDENCE_ENABLED AWK_UI_PATH_REGEX 2>/dev/null || true
 unset AWK_UI_EVIDENCE_ROOT AWK_UI_EVIDENCE_PLAN 2>/dev/null || true
-unset AQM_UI_EVIDENCE_ENABLED AQM_UI_PATH_REGEX 2>/dev/null || true
-unset AQM_UI_EVIDENCE_ROOT AQM_UI_EVIDENCE_PLAN 2>/dev/null || true
-unset AWK_AGENT AWK_MODEL AWK_EFFORT AQM_AGENT AQM_MODEL AQM_EFFORT 2>/dev/null || true
-unset AWK_LESSONS_REQUIRED AQM_LESSONS_REQUIRED 2>/dev/null || true
-unset AWK_FORBID_COMMIT_HASHES AQM_FORBID_COMMIT_HASHES 2>/dev/null || true
-unset AWK_COORDINATOR_MODELS AQM_COORDINATOR_MODELS 2>/dev/null || true
+unset AWK_AGENT AWK_MODEL AWK_EFFORT 2>/dev/null || true
+unset AWK_LESSONS_REQUIRED 2>/dev/null || true
+unset AWK_FORBID_COMMIT_HASHES 2>/dev/null || true
+unset AWK_COORDINATOR_MODELS 2>/dev/null || true
 unset AWK_GH_COMMENT_STATE AWK_GH_ISSUE_LIST_JSON AWK_GH_LABEL_LIST_JSON 2>/dev/null || true
 unset AWK_GH_PR_LIST_JSON AWK_GH_FAIL_PR_LIST AWK_GH_FAIL_ISSUE_LIST 2>/dev/null || true
-unset AWK_GH_TIMELINE_TSV 2>/dev/null || true
+unset AWK_GH_TIMELINE_TSV AWK_GH_REPO_OWNER_JSON 2>/dev/null || true
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL 2>/dev/null || true
 
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-workflow-test.XXXXXX") || exit 1
@@ -170,7 +167,11 @@ case "$1 $2" in
     esac
     ;;
   "repo view")
-    printf '{"nameWithOwner":"example/repo"}\n'
+    if [ -n "${AWK_GH_REPO_OWNER_JSON:-}" ] && [ -f "${AWK_GH_REPO_OWNER_JSON:-}" ]; then
+      cat "$AWK_GH_REPO_OWNER_JSON"
+    else
+      printf '{"nameWithOwner":"example/repo"}\n'
+    fi
     ;;
   "issue view")
     if [ -n "${AWK_GH_FAIL_ISSUE_VIEW:-}" ]; then
@@ -269,10 +270,10 @@ write_fixture_conf() {
   _conf_dir=$1
   _ui_regex=${2:-}
   if [ -n "$_ui_regex" ]; then
-    printf 'AWK_KIT_VERSION="1.15.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
+    printf 'AWK_KIT_VERSION="1.19.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" "$_ui_regex" > "$_conf_dir/.agent-workflow.conf"
   else
-    printf 'AWK_KIT_VERSION="1.15.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
+    printf 'AWK_KIT_VERSION="1.19.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" > "$_conf_dir/.agent-workflow.conf"
   fi
 }
@@ -321,6 +322,14 @@ assert_out_contains() {
   fi
 }
 
+assert_out_lacks() {
+  if grep -Fq -e "$2" "$TMP_ROOT/last.out"; then
+    no "$1" "stdout unexpectedly contains: $2"
+  else
+    ok "$1"
+  fi
+}
+
 # Write a valid before-shot receipt inside a fixture repository.
 write_receipt() {
   _r_repo=$1
@@ -333,6 +342,20 @@ write_receipt() {
   printf 'issue=%s\nmode=before-and-after\nhead=%s\nsha256=%s\nalt=Before: old screen\nimage=%s\n' \
     "$_r_issue" "$_r_head" "$_r_sha" "$_r_image" > "$_r_repo/.agent-ui-evidence/${_r_issue}/receipt"
 }
+
+PLAN_BODY='### Files
+- scripts/example.sh
+
+### Order
+1. Edit the script.
+
+### Risks
+- Low risk.
+
+### Proof
+- ./scripts/test-workflow.sh'
+REVIEW_BODY='Verdict: APPROVED
+Important: 0 · Nits: 1'
 
 printf '== agent-commit.sh ==\n'
 
@@ -381,7 +404,7 @@ done
 
 stage_change "$repo_ac" skip-env-bypass
 expect_fail "agent-commit refuses an auto-closing keyword even with AWK_SKIP_ISSUE_REF=1" \
-  run_in "$repo_ac" env AWK_SKIP_ISSUE_REF=1 AQM_SKIP_ISSUE_REF=1 \
+  run_in "$repo_ac" env AWK_SKIP_ISSUE_REF=1 \
   GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
   AWK_CO_AUTHOR_EMAIL="$OWNER_EMAIL" \
   "$AGENT_COMMIT" -m "test: Fixes #6"
@@ -398,8 +421,8 @@ expect_fail "agent-commit refuses a UI commit without a before-shot receipt" \
 
 # Ambient UI-evidence overrides cannot switch off a repository's own gate.
 expect_fail "agent-commit ignores AWK_UI_EVIDENCE_ENABLED=false and keeps the UI gate" \
-  run_in "$repo_ac" env AWK_UI_EVIDENCE_ENABLED=false AQM_UI_EVIDENCE_ENABLED=false \
-  AWK_UI_PATH_REGEX='.*' AQM_UI_PATH_REGEX='.*' \
+  run_in "$repo_ac" env AWK_UI_EVIDENCE_ENABLED=false \
+  AWK_UI_PATH_REGEX='.*' \
   GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
   AWK_CO_AUTHOR_EMAIL="$OWNER_EMAIL" \
   "$AGENT_COMMIT" -m "feat: change the screen" -m "Refs #6"
@@ -493,12 +516,16 @@ write_msg 'feat: add the workflow'
 expect_fail "commit-msg requires an issue reference when AWK_REQUIRE_ISSUE_REF=1" \
   run_in "$repo_cm" env AWK_REQUIRE_ISSUE_REF=1 sh "$HOOK" "$repo_cm/msg.txt"
 
-expect_fail "commit-msg still honours the AQM_REQUIRE_ISSUE_REF fallback" \
-  run_in "$repo_cm" env AQM_REQUIRE_ISSUE_REF=1 sh "$HOOK" "$repo_cm/msg.txt"
-
 run_in "$repo_cm" git remote add origin 'https://github.invalid/example/repo.git'
 expect_fail "commit-msg requires an issue reference when origin exists" \
   run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+# The removed legacy prefix must have no effect: setting it cannot skip the
+# issue-reference requirement.
+legacy_prefix=AQM
+write_msg 'feat: add the workflow'
+expect_fail "commit-msg ignores the removed legacy skip-issue-ref alias" \
+  run_in "$repo_cm" env "${legacy_prefix}_SKIP_ISSUE_REF=1" sh "$HOOK" "$repo_cm/msg.txt"
 
 for keyword in Fixes Closes Resolves; do
   write_msg "feat: add the workflow
@@ -532,6 +559,98 @@ write_msg 'feat: use prefix #6 in test fixture
 
 Refs #6'
 expect_ok "commit-msg does not false-positive on prefix #6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+# Auto-closing keyword forms: glued colon, space before colon, GH-<n>, full GitHub issue URL.
+write_msg 'feat: add the workflow
+
+Fixes:#6'
+expect_fail "commit-msg rejects glued-colon Fixes:#6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Closes:octo-org/octo-repo#6'
+expect_fail "commit-msg rejects glued-colon cross-repo Closes:octo-org/octo-repo#6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Fixes : #6'
+expect_fail "commit-msg rejects space-before-colon Fixes : #6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Resolves :#6'
+expect_fail "commit-msg rejects space-before-colon Resolves :#6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes GH-6'
+expect_fail "commit-msg rejects GH-<n> form Fixes GH-6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Closes:gh-42'
+expect_fail "commit-msg rejects lowercase glued-colon Closes:gh-42" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes https://github.com/octo-org/octo-repo/issues/6'
+expect_fail "commit-msg rejects full GitHub issue URL" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Closes: http://github.com/octo-org/octo-repo/issues/6'
+expect_fail "commit-msg rejects http GitHub issue URL with colon" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+# Benign non-matches for auto-closing keyword check.
+write_msg 'feat: add the workflow
+
+Refs #6
+Refs GH-6
+Refs https://github.com/octo-org/octo-repo/issues/6'
+expect_ok "commit-msg allows non-closing Refs before issue targets" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes https://example.test/octo-org/octo-repo/issues/6'
+expect_ok "commit-msg allows non-GitHub issue URL after Fixes" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes#6'
+expect_ok "commit-msg does not false-positive on Fixes#6 without colon or space" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes #6abc
+Fixes GH-6abc
+Fixes https://github.com/octo-org/octo-repo/issues/6abc'
+expect_ok "commit-msg does not false-positive on partial trailing word tokens" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+prefixFixes #6'
+expect_ok "commit-msg does not false-positive on leading word character prefixFixes #6" \
   run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
 
 write_msg 'Merge branch fixture into main'
@@ -844,6 +963,89 @@ expect_fail "check-title rejects a PR whose commits contain an auto-closing keyw
   run_in "$repo_ct" "$CHECK_TITLE" --event pull_request --title "Human PR title" \
   --base-sha "$ac_base" --head-sha "$ac_head"
 
+# PR body auto-closing keyword forms: glued colon, space before colon, GH-<n>, full GitHub issue URL.
+expect_fail "check-title rejects PR body glued-colon Fixes:#6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes:#6"
+
+expect_fail "check-title rejects PR body glued-colon cross-repo Closes:octo-org/octo-repo#6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Closes:octo-org/octo-repo#6"
+
+expect_fail "check-title rejects PR body space-before-colon Fixes : #6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes : #6"
+
+expect_fail "check-title rejects PR body space-before-colon Resolves :#6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Resolves :#6"
+
+expect_fail "check-title rejects PR body GH-<n> form Fixes GH-6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes GH-6"
+
+expect_fail "check-title rejects PR body lowercase glued-colon Closes:gh-42" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Closes:gh-42"
+
+expect_fail "check-title rejects PR body full GitHub issue URL" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes https://github.com/octo-org/octo-repo/issues/6"
+
+expect_fail "check-title rejects PR body http GitHub issue URL with colon" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Closes: http://github.com/octo-org/octo-repo/issues/6"
+
+# PR body benign non-matches.
+expect_ok "check-title allows non-closing Refs before issue targets in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Refs #6, Refs GH-6, Refs https://github.com/octo-org/octo-repo/issues/6"
+
+expect_ok "check-title allows non-GitHub issue URL after Fixes in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes https://example.test/octo-org/octo-repo/issues/6"
+
+expect_ok "check-title does not false-positive on Fixes#6 without colon or space in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes#6"
+
+expect_ok "check-title does not false-positive on partial trailing word tokens in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes #6abc and Fixes GH-6abc and Fixes https://github.com/octo-org/octo-repo/issues/6abc"
+
+expect_ok "check-title does not false-positive on leading word character prefixFixes #6 in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "prefixFixes #6"
+
+multiline_body=$(printf 'Fixes\n#6')
+expect_ok "check-title keeps autoclose matching on a single line in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "$multiline_body"
+
+# Commit-range auto-closing keyword forms in check-title.
+for ac_msg in \
+  "chore: Fixes:#6" \
+  "chore: Fixes : #6" \
+  "chore: Fixes GH-6" \
+  "chore: Fixes https://github.com/octo-org/octo-repo/issues/6"
+do
+  ac_range_base=$(run_in "$repo_ct" git rev-parse HEAD)
+  stage_change "$repo_ct" "autoclose-range-$(printf '%s' "$ac_msg" | cksum | awk '{print $1}')"
+  run_in "$repo_ct" git commit --no-verify -q -m "$ac_msg"
+  ac_range_head=$(run_in "$repo_ct" git rev-parse HEAD)
+  expect_fail "check-title rejects commit-range auto-closing form: $ac_msg" \
+    run_in "$repo_ct" "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+    --base-sha "$ac_range_base" --head-sha "$ac_range_head"
+done
+
+ac_ok_base=$(run_in "$repo_ct" git rev-parse HEAD)
+stage_change "$repo_ct" autoclose-range-benign
+run_in "$repo_ct" git commit --no-verify -q -m "chore: Refs #6, Fixes#6, Fixes #6abc, prefixFixes #6, Fixes https://example.test/octo-org/octo-repo/issues/6"
+ac_ok_head=$(run_in "$repo_ct" git rev-parse HEAD)
+expect_ok "check-title allows benign non-matching forms in commit-range" \
+  run_in "$repo_ct" "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --base-sha "$ac_ok_base" --head-sha "$ac_ok_head"
+
 printf '\n== scripts/gh-issue-workflow.sh ==\n'
 
 repo_iw=$(new_repo issue-workflow) || {
@@ -887,8 +1089,12 @@ expect_fail "gh-issue-workflow create rejects an auto-closing keyword in the bod
 
 : > "$AWK_GH_LOG"
 for stage in implementation review; do
+  stage_body="Stage body for $stage."
+  if [ "$stage" = "review" ]; then
+    stage_body="$REVIEW_BODY"
+  fi
   expect_ok "gh-issue-workflow comment posts the $stage stage with agent attribution" \
-    run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 "$stage" "Stage body for $stage." \
+    run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 "$stage" "$stage_body" \
     --agent t3-code --model grok-4.7 --effort high
 done
 
@@ -902,7 +1108,7 @@ assert_log_contains "gh-issue-workflow comment writes the lessons header" "## [L
 # depend on this repository's own setting): a plan needs no UI evidence line.
 expect_ok "gh-issue-workflow comment accepts a plan without a UI evidence line when disabled" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
-  "$ISSUE_WORKFLOW" comment 6 plan "Plan body for plan." \
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY" \
   --agent t3-code --model gemini-4-neon --effort high
 assert_log_contains "gh-issue-workflow comment posts to the issue" "issue comment 6 --body"
 assert_log_contains "gh-issue-workflow comment writes the plan header" "## [PLAN]"
@@ -913,16 +1119,81 @@ assert_log_contains "gh-issue-workflow comment records agent, model and effort" 
 
 expect_ok "gh-issue-workflow comment accepts an optional UI evidence line when disabled" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
-  "$ISSUE_WORKFLOW" comment 6 plan "Plan body with the line.
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY
 
 UI evidence: none" --agent t3-code --model gemini-4-neon --effort high
 
 expect_fail "gh-issue-workflow comment rejects contradictory UI evidence lines" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
-  "$ISSUE_WORKFLOW" comment 6 plan "Both lines.
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY
 
 UI evidence: none
 UI evidence: before-and-after" --agent t3-code --model gemini-4-neon
+
+# A plan must name Files, Order, Risks and Proof in a markdown heading.
+for plan_heading in Files Order Risks Proof; do
+  plan_missing="$PLAN_BODY"
+  plan_missing="$(printf '%s\n' "$plan_missing" | grep -v "^### ${plan_heading}\$")"
+  expect_fail "a [PLAN] missing the $plan_heading heading is refused" \
+    run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
+    "$ISSUE_WORKFLOW" comment 6 plan "$plan_missing" \
+    --agent t3-code --model gemini-4-neon
+  if grep -Fq "$plan_heading" "$TMP_ROOT/last.err"; then
+    ok "the missing-$plan_heading refusal names the missing heading"
+  else
+    no "the missing-$plan_heading refusal names the missing heading" "stderr: $(last_error)"
+  fi
+done
+
+expect_fail "a [PLAN] missing a heading prints the cold-reader bar" \
+  run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
+  "$ISSUE_WORKFLOW" comment 6 plan "Only prose in this plan." \
+  --agent t3-code --model gemini-4-neon
+if grep -Fq 'cold reader' "$TMP_ROOT/last.err" || grep -Fqi 'cold-reader' "$TMP_ROOT/last.err"; then
+  ok "the [PLAN] refusal states the cold-reader bar"
+else
+  no "the [PLAN] refusal states the cold-reader bar" "stderr: $(last_error)"
+fi
+expect_ok "a [PLAN] with all four headings is accepted" \
+  run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY" \
+  --agent t3-code --model gemini-4-neon
+expect_ok "a [PLAN] accepts extra words and a lowercase level-3 heading" \
+  run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
+  "$ISSUE_WORKFLOW" comment 6 plan "### files that change
+- a.sh
+
+### Order of work
+1. edit
+
+### Risks and mitigations
+none
+
+### Proof of fix
+test" --agent t3-code --model gemini-4-neon
+expect_ok "a --human [PLAN] is exempt from the heading guard" \
+  run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
+  "$ISSUE_WORKFLOW" comment 6 plan "A human plan in prose." --human
+
+# A [REVIEW] must carry a verdict and tally line; APPROVED cannot have Important > 0.
+expect_fail "a [REVIEW] without a verdict line is refused" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 review "Important: 0 · Nits: 0" \
+  --agent t3-code --model grok-4.7
+expect_fail "a [REVIEW] without a tally line is refused" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 review "Verdict: APPROVED" \
+  --agent t3-code --model grok-4.7
+expect_fail "a [REVIEW] APPROVED with Important 1 is refused" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 review "Verdict: APPROVED
+Important: 1 · Nits: 0" --agent t3-code --model grok-4.7
+expect_ok "a [REVIEW] accepts pipe, comma and semicolon tally separators" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 review "Verdict: APPROVED
+Important: 0 | Nits: 2" --agent t3-code --model grok-4.7
+expect_ok "a [REVIEW] tolerates markdown emphasis on the verdict and tally" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 review "**Verdict:** APPROVED
+**Important:** 0 , **Nits:** 3" --agent t3-code --model grok-4.7
+expect_ok "a [REVIEW] CHANGES REQUESTED with Important findings is accepted" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 review "Verdict: CHANGES REQUESTED
+Important: 2 ; Nits: 1" --agent t3-code --model grok-4.7
 
 expect_fail "gh-issue-workflow before-shot refuses to run while UI evidence is disabled" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
@@ -935,14 +1206,8 @@ expect_ok "gh-issue-workflow comment allows a testing note without screenshots w
 
 expect_ok "gh-issue-workflow comment falls back to AWK_AGENT/AWK_MODEL/AWK_EFFORT" \
   run_in "$repo_iw" env AWK_AGENT=codex AWK_MODEL=gpt-5.4 AWK_EFFORT=xhigh \
-  "$ISSUE_WORKFLOW" comment 6 review "Attribution from the environment."
+  "$ISSUE_WORKFLOW" comment 6 review "$REVIEW_BODY"
 assert_log_contains "gh-issue-workflow comment uses the environment attribution" \
-  '_Contributor: `codex` (`gpt-5.4`, effort: `xhigh`)_'
-
-expect_ok "gh-issue-workflow comment also accepts the AQM attribution fallback" \
-  run_in "$repo_iw" env AQM_AGENT=codex AQM_MODEL=gpt-5.4 AQM_EFFORT=xhigh \
-  "$ISSUE_WORKFLOW" comment 6 review "Attribution from the legacy environment."
-assert_log_contains "gh-issue-workflow comment uses the AQM attribution" \
   '_Contributor: `codex` (`gpt-5.4`, effort: `xhigh`)_'
 
 expect_ok "gh-issue-workflow comment supports human attribution" \
@@ -951,11 +1216,11 @@ assert_log_contains "gh-issue-workflow comment records the human contributor" '_
 
 expect_fail "gh-issue-workflow comment rejects missing attribution" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
-  "$ISSUE_WORKFLOW" comment 6 plan "No attribution at all."
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY"
 
 expect_fail "gh-issue-workflow comment rejects --human mixed with --agent" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
-  "$ISSUE_WORKFLOW" comment 6 plan "Mixed attribution." --human --agent t3-code
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY" --human --agent t3-code
 
 expect_fail "gh-issue-workflow comment rejects a bad stage" \
   run_in "$repo_iw" "$ISSUE_WORKFLOW" comment 6 retrospective "Bad stage." --agent t3-code --model grok-4.7
@@ -966,7 +1231,7 @@ else
 fi
 
 expect_fail "gh-issue-workflow comment rejects a non-numeric issue number" \
-  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment "#6" plan "Bad number." --agent t3-code --model grok-4.7
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" comment "#6" plan "$PLAN_BODY" --agent t3-code --model grok-4.7
 
 # --- repository-owned .githooks/commit-msg.d/ checks -----------------------
 #
@@ -1036,7 +1301,8 @@ assert_log_lacks "a refused create never reaches gh" "issue create"
 
 : > "$AWK_GH_LOG"
 expect_fail "gh-issue-workflow comment is refused by a commit-msg.d check" \
-  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 review "Checked account $ext_acct." \
+  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 review "$REVIEW_BODY
+Checked account $ext_acct." \
   --agent t3-code --model grok-4.7 --effort high
 assert_log_lacks "a refused comment never reaches gh" "issue comment"
 
@@ -1045,7 +1311,8 @@ expect_ok "gh-issue-workflow create passes when the commit-msg.d check allows it
   run_in "$repo_ext" "$EXT_WORKFLOW" create "Record the meter" "Account ACCT-000000."
 assert_log_contains "an allowed create reaches gh" "issue create --title Record the meter"
 expect_ok "gh-issue-workflow comment passes when the commit-msg.d check allows it" \
-  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 review "Checked the synthetic account." \
+  run_in "$repo_ext" "$EXT_WORKFLOW" comment 6 review "$REVIEW_BODY
+Checked the synthetic account." \
   --agent t3-code --model grok-4.7 --effort high
 assert_log_contains "an allowed comment reaches gh" "issue comment 6 --body"
 
@@ -1181,7 +1448,7 @@ expect_ok "gh-issue-workflow comment strips a duplicate stage heading" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
   "$ISSUE_WORKFLOW" comment 6 plan "## [PLAN]
 
-Real plan body." --agent t3-code --model grok-4.7
+$PLAN_BODY" --agent t3-code --model grok-4.7
 header_count=$(grep -o '## \[PLAN\]' "$AWK_GH_LOG" | wc -l | tr -d ' ')
 if [ "$header_count" = "1" ]; then
   ok "gh-issue-workflow comment writes exactly one stage heading"
@@ -1199,21 +1466,27 @@ assert_log_lacks "gh-issue-workflow comment does not reach gh after a hygiene fa
 expect_fail "gh-issue-workflow comment rejects an auto-closing keyword" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
   "$ISSUE_WORKFLOW" comment 6 plan \
-  "This plan Fixes #6 directly." --agent t3-code --model grok-4.7
+  "$PLAN_BODY
+
+This plan Fixes #6 directly." --agent t3-code --model grok-4.7
 assert_log_lacks "gh-issue-workflow comment does not reach gh after an auto-close failure" "issue comment"
 
 : > "$AWK_GH_LOG"
 expect_fail "gh-issue-workflow comment rejects a cross-repo auto-closing keyword" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
   "$ISSUE_WORKFLOW" comment 6 plan \
-  "Fixes octo-org/octo-repo#6" --agent t3-code --model grok-4.7
+  "$PLAN_BODY
+
+Fixes octo-org/octo-repo#6" --agent t3-code --model grok-4.7
 assert_log_lacks "gh-issue-workflow comment does not reach gh after cross-repo auto-close" "issue comment"
 
 : > "$AWK_GH_LOG"
 expect_fail "gh-issue-workflow comment rejects a hash-prefixed auto-closing heading" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=false \
   "$ISSUE_WORKFLOW" comment 6 plan \
-  "# Fixes #6" --agent t3-code --model grok-4.7
+  "# Fixes #6
+
+$PLAN_BODY" --agent t3-code --model grok-4.7
 assert_log_lacks "gh-issue-workflow comment does not reach gh after hash-prefixed auto-close" "issue comment"
 
 # --- FORBID_COMMIT_HASHES: refuse comments that cite a real commit hash -----
@@ -1378,6 +1651,375 @@ expect_exit 0 "overlaps strips repeated ./ prefixes" \
 assert_out_contains "the repeated ./ prefix is normalised" "No open PRs or issues touch: docs/notes.md"
 unset AWK_GH_PR_LIST_JSON
 
+# --- stats: read-only summary of recently closed issues with a [PLAN] ------
+
+cat > "$TMP_ROOT/stats-issues.json" <<'JSON'
+[
+  {
+    "number": 40,
+    "title": "First issue",
+    "closedAt": "2026-01-01T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-01-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-01-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`deepseek-v4.1-flash`, effort: `high`)_\n\nimpl"},
+      {"createdAt": "2026-01-01T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"},
+      {"createdAt": "2026-01-01T02:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\n- Lesson one. Encoded: test — scripts/test-workflow.sh\n- Lesson two. Encoded: lint — viewer/eslint.config.js"}
+    ]
+  },
+  {
+    "number": 41,
+    "title": "Second issue",
+    "closedAt": "2026-01-01T06:00:00Z",
+    "comments": [
+      {"createdAt": "2026-01-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-01-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `antigravity` (`gemini-4-hydrogen`, effort: `high`)_\n\nimpl"},
+      {"createdAt": "2026-01-01T02:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 0"},
+      {"createdAt": "2026-01-01T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nCHANGES REQUESTED: needs a test"},
+      {"createdAt": "2026-01-01T03:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\n- Skill lesson. Encoded: skill — t3-cheap-workers/SKILL.md\n- Docs and issue lesson. Encoded: docs, issue #12 — docs/guide.md. why not further left: judgement call"}
+    ]
+  },
+  {
+    "number": 42,
+    "title": "No review, no new lessons",
+    "closedAt": "2026-01-01T02:00:00Z",
+    "comments": [
+      {"createdAt": "2026-01-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-01-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
+      {"createdAt": "2026-01-01T01:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\nNo new lessons: one-line typo"}
+    ]
+  },
+  {
+    "number": 43,
+    "title": "No plan at all",
+    "closedAt": "2026-01-01T05:00:00Z",
+    "comments": [
+      {"createdAt": "2026-01-01T00:00:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"}
+    ]
+  },
+  {
+    "number": 44,
+    "title": "Legacy approved review",
+    "closedAt": "2026-01-01T03:00:00Z",
+    "comments": [
+      {"createdAt": "2026-01-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-01-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`opencode-go/deepseek-v4.1-flash`, effort: `high`)_\n\nimpl"},
+      {"createdAt": "2026-01-01T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nLooks good, APPROVED"},
+      {"createdAt": "2026-01-01T02:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\n- Test and docs lesson. Encoded: test, docs — scripts/test-workflow.sh\n- Bare issue lesson. Encoded: issue #12 — deji/agent-skills#12"}
+    ]
+  }
+]
+JSON
+
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/stats-issues.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats prints lead time, rounds, first-pass rate and lesson kinds" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats
+assert_log_contains "stats asks gh for closed issues with the default limit" "issue list --state closed --limit 50"
+assert_out_contains "stats lists the issue number" "#40"
+assert_out_contains "stats lists the lead time" "4.0h"
+assert_out_contains "stats reports the median lead time" "Median lead time: 3.5h"
+assert_out_contains "stats reports the overall first-pass rate" "First-pass approval: 67% (2/3)"
+assert_out_contains "stats reports first-pass rate per implementer model" "deepseek-v4.1-flash: 100% (2/2)"
+if grep -Fq "opencode-go/deepseek-v4.1-flash: " "$TMP_ROOT/last.out"; then
+  no "stats groups provider-prefixed and bare model ids into one bucket" "stdout lists opencode-go/deepseek-v4.1-flash"
+else
+  ok "stats groups provider-prefixed and bare model ids into one bucket"
+fi
+assert_out_contains "stats labels kind counts as kind tags" "Lesson kind tags: docs=2, issue=2, lint=1, skill=1, test=2"
+assert_out_contains "stats states the shift-left share over lesson lines" "Shift-left share: 50% (3/6 lesson lines)"
+assert_out_contains "stats states the issue share over lesson lines" "Issue share: 17% (1/6 lesson lines)"
+assert_out_contains "stats states the other share over lesson lines" "Other share: 0% (0/6 lesson lines)"
+assert_out_contains "stats reports the no-new-lessons count" "No new lessons: 1"
+if grep -Fq "#43" "$TMP_ROOT/last.out"; then
+  no "stats skips closed issues without a [PLAN]" "stdout lists #43"
+else
+  ok "stats skips closed issues without a [PLAN]"
+fi
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --limit passes the limit to gh" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --limit 2
+assert_log_contains "stats forwards --limit" "issue list --state closed --limit 2"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --json prints parseable JSON" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --json
+if python3 - "$TMP_ROOT/last.out" <<'PY'
+import json
+import sys
+
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+issues = {row["number"]: row for row in payload["issues"]}
+summary = payload["summary"]
+assert 43 not in issues, issues
+assert issues[40]["lead_time_seconds"] == 14400, issues[40]
+assert issues[40]["review_rounds"] == 1, issues[40]
+assert issues[40]["first_pass_approved"] is True, issues[40]
+assert issues[40]["implementer_model"] == "deepseek-v4.1-flash", issues[40]
+assert issues[40]["lesson_kinds"] == ["lint", "test"], issues[40]
+assert issues[41]["review_rounds"] == 2, issues[41]
+assert issues[41]["first_pass_approved"] is False, issues[41]
+assert issues[41]["implementer_model"] == "gemini-4-hydrogen", issues[41]
+assert issues[41]["lesson_kinds"] == ["docs", "issue", "skill"], issues[41]
+assert issues[42]["first_pass_approved"] is None, issues[42]
+assert issues[42]["no_new_lessons"] is True, issues[42]
+assert issues[44]["first_pass_approved"] is True, issues[44]
+assert issues[44]["implementer_model"] == "deepseek-v4.1-flash", issues[44]
+assert issues[44]["lesson_kinds"] == ["docs", "issue", "test"], issues[44]
+assert summary["median_lead_time_seconds"] == 12600, summary
+assert summary["first_pass_approval"]["approved"] == 2, summary
+assert summary["first_pass_approval"]["reviewed"] == 3, summary
+assert set(summary["first_pass_by_implementer"]) == {"deepseek-v4.1-flash", "gemini-4-hydrogen"}, summary
+assert summary["first_pass_by_implementer"]["deepseek-v4.1-flash"]["reviewed"] == 2, summary
+assert abs(summary["first_pass_by_implementer"]["deepseek-v4.1-flash"]["rate"] - 1.0) < 1e-9, summary
+assert summary["first_pass_by_implementer"]["gemini-4-hydrogen"]["rate"] == 0.0, summary
+assert summary["lesson_lines"] == 6, summary
+assert summary["lesson_kind_tags"] == {"docs": 2, "issue": 2, "lint": 1, "skill": 1, "test": 2}, summary
+assert summary["lesson_categories"]["shift_left"] == 3, summary
+assert summary["lesson_categories"]["skill"] == 1, summary
+assert summary["lesson_categories"]["docs_memory"] == 1, summary
+assert summary["lesson_categories"]["issue"] == 1, summary
+assert summary["lesson_categories"]["other"] == 0, summary
+assert abs(summary["shift_left_share"] - 0.5) < 1e-9, summary
+assert abs(summary["skill_share"] - 1.0 / 6) < 1e-9, summary
+assert abs(summary["docs_memory_share"] - 1.0 / 6) < 1e-9, summary
+assert abs(summary["issue_share"] - 1.0 / 6) < 1e-9, summary
+assert summary["other_share"] == 0.0, summary
+assert summary["no_new_lessons"] == 1, summary
+PY
+then
+  ok "stats --json reports the expected per-issue and aggregate fields"
+else
+  no "stats --json reports the expected per-issue and aggregate fields" "$(head -c 500 "$TMP_ROOT/last.out")"
+fi
+
+: > "$TMP_ROOT/last.out"
+expect_exit 1 "gh-issue-workflow stats exits 1 when gh fails" \
+  run_in "$repo_iw" env AWK_GH_FAIL_ISSUE_LIST=1 "$ISSUE_WORKFLOW" stats
+if [ -s "$TMP_ROOT/last.out" ]; then
+  no "stats prints no partial table when gh fails" "stdout: $(head -c 200 "$TMP_ROOT/last.out")"
+else
+  ok "stats prints no partial table when gh fails"
+fi
+if grep -Fq 'Cannot list closed issues' "$TMP_ROOT/last.err"; then
+  ok "stats names the gh failure"
+else
+  no "stats names the gh failure" "stderr: $(last_error)"
+fi
+
+expect_exit 1 "gh-issue-workflow stats rejects --limit 0" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --limit 0
+
+# --- stats --repo and the per-row --json fields ----------------------------
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --repo passes the repository to gh" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo deji/x
+assert_log_contains "stats --repo reaches gh as -R deji/x" "issue list -R deji/x --state closed --limit 50"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --repo=owner/name passes the repository to gh" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo=deji/y
+assert_log_contains "stats --repo= reaches gh as -R deji/y" "issue list -R deji/y --state closed"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats without --repo sends no -R" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats
+assert_log_lacks "stats without --repo sends no -R" " -R "
+
+: > "$AWK_GH_LOG"
+expect_exit 1 "gh-issue-workflow stats rejects a malformed --repo" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo "not a repo"
+assert_log_lacks "stats rejects a malformed --repo before calling gh" "issue list"
+if grep -Fq 'must be <owner/name>' "$TMP_ROOT/last.err"; then
+  ok "stats names the malformed --repo"
+else
+  no "stats names the malformed --repo" "stderr: $(last_error)"
+fi
+
+expect_exit 1 "gh-issue-workflow stats rejects --repo= with no value" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo=
+expect_exit 1 "gh-issue-workflow stats rejects --repo with no value" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo
+
+cat > "$TMP_ROOT/stats-fields-issues.json" <<'JSON'
+[
+  {
+    "number": 50,
+    "title": "Upgrade agent-workflow-kit in agent-evals",
+    "closedAt": "2026-02-01T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`opencode-go/deepseek-v4.1-flash`, effort: `High`)_\n\nimpl"},
+      {"createdAt": "2026-02-01T02:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 0"},
+      {"createdAt": "2026-02-01T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nPass 1 (`CHANGES_REQUESTED`): needs a test\n\nPass 2\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 51,
+    "title": "Fix stats parsing",
+    "closedAt": "2026-02-02T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-02T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-02T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `claude` (`claude-opus-5-5-medium`)_\n\nimpl"},
+      {"createdAt": "2026-02-02T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 52,
+    "title": "Kit rollout to the remaining repos",
+    "closedAt": "2026-02-03T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-03T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-03T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
+      {"createdAt": "2026-02-03T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: human_\n\nRound 1 notes, no verdict yet.\nSelf-review: looks fine"},
+      {"createdAt": "2026-02-03T02:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nRound 3 check\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 53,
+    "title": "Add --repo to stats",
+    "closedAt": "2026-02-04T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-04T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-04T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `antigravity` (`gemini-4-hydrogen`)_\n\nimpl"},
+      {"createdAt": "2026-02-04T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nRound 1: APPROVED with nits\nImportant: 0 · Nits: 1\n\nRound 2: re-checked\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 54,
+    "title": "Migrate agent-workflow-kit consumers",
+    "closedAt": "2026-02-05T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-05T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"}
+    ]
+  },
+  {
+    "number": 55,
+    "title": "Summarised review with no round markers",
+    "closedAt": "2026-02-06T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-06T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-06T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nimpl"},
+      {"createdAt": "2026-02-06T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `antigravity` (`gemini-4-neon`)_\n\nAPPROVED after one round. The first review asked for changes; all were fixed."}
+    ]
+  }
+]
+JSON
+
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/stats-fields-issues.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --json --repo prints the per-row fields" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --json --repo deji/x
+assert_log_contains "stats --json --repo reaches gh as -R deji/x" "issue list -R deji/x --state closed --limit 50"
+
+python3 - "$TMP_ROOT/last.out" > "$TMP_ROOT/stats-fields.checks" <<'PY'
+import json
+import sys
+
+results = []
+
+
+def check(label, actual, expected):
+    # type() too, so True never passes for 1 and None never for "<missing>".
+    if type(actual) is type(expected) and actual == expected:
+        results.append(("PASS", label, ""))
+    else:
+        results.append(
+            ("FAIL", label, "expected %r, got %r" % (expected, actual))
+        )
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        payload = json.load(handle)
+    rows = {row["number"]: row for row in payload["issues"]}
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print("FAIL|stats --json output parses|%s" % exc)
+    sys.exit(0)
+
+EXPECTED = {
+    50: {
+        "implementer_effort": "high",
+        "reviewer_model": "grok-4.7",
+        "self_review": False,
+        "chore": True,
+        "rounds_from_text": 2,
+        "round1_verdict": "CHANGES REQUESTED",
+        "review_unclear": False,
+    },
+    51: {
+        "implementer_effort": "medium",
+        "reviewer_model": "claude-opus-5-5",
+        "self_review": True,
+        "chore": False,
+        "rounds_from_text": None,
+        "round1_verdict": None,
+        "review_unclear": False,
+    },
+    52: {
+        "implementer_effort": None,
+        "reviewer_model": None,
+        "self_review": True,
+        "chore": True,
+        "rounds_from_text": 3,
+        "round1_verdict": None,
+        "review_unclear": True,
+    },
+    53: {
+        "implementer_effort": None,
+        "reviewer_model": "claude-opus-5-5",
+        "self_review": False,
+        "chore": False,
+        "rounds_from_text": 2,
+        "round1_verdict": "APPROVED",
+        "review_unclear": False,
+    },
+    54: {
+        "implementer_effort": None,
+        "reviewer_model": None,
+        "self_review": False,
+        "chore": True,
+        "rounds_from_text": None,
+        "round1_verdict": None,
+        "review_unclear": False,
+    },
+    55: {
+        "implementer_effort": None,
+        "reviewer_model": "gemini-4-neon",
+        "self_review": False,
+        "chore": False,
+        "rounds_from_text": None,
+        "round1_verdict": None,
+        "review_unclear": True,
+    },
+}
+for number in sorted(EXPECTED):
+    row = rows.get(number, {})
+    for name, expected in EXPECTED[number].items():
+        check(
+            "stats --json #%d %s is %r" % (number, name, expected),
+            row.get(name, "<missing>"),
+            expected,
+        )
+
+for status, label, detail in results:
+    print("%s|%s|%s" % (status, label, detail))
+PY
+
+if [ ! -s "$TMP_ROOT/stats-fields.checks" ]; then
+  no "stats --json per-row field checks ran" "the checker printed nothing"
+fi
+while IFS='|' read -r _field_status _field_label _field_detail; do
+  if [ "$_field_status" = "PASS" ]; then
+    ok "$_field_label"
+  else
+    no "$_field_label" "$_field_detail"
+  fi
+done < "$TMP_ROOT/stats-fields.checks"
+
+unset AWK_GH_ISSUE_LIST_JSON
+
 # --- UI evidence enabled through the environment override ------------------
 
 printf 'synthetic-before-bytes\n' > "$TMP_ROOT/before.png"
@@ -1417,13 +2059,13 @@ expect_fail "before-shot detects a UI change against a custom trunk branch" \
 
 expect_fail "gh-issue-workflow fails closed on an invalid UI_PATH_REGEX" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=true AWK_UI_PATH_REGEX='[unterminated' \
-  "$ISSUE_WORKFLOW" comment 6 plan "Plan body.
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY
 
 UI evidence: none" --agent t3-code --model gemini-4-neon
 
 expect_fail "UI evidence enabled: a plan without a UI evidence line is rejected" \
   run_in "$repo_iw" env AWK_UI_EVIDENCE_ENABLED=true AWK_UI_PATH_REGEX='^src/ui/' \
-  "$ISSUE_WORKFLOW" comment 6 plan "Plan body without the line." \
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY" \
   --agent t3-code --model gemini-4-neon --effort high
 
 expect_ok "UI evidence enabled: before-shot records a UI evidence: none decision" \
@@ -1514,7 +2156,7 @@ cat > "$TMP_ROOT/issue-complete.json" <<'JSON'
 {"body":"## [PLAN]\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_\n\nplan body"},
 {"body":"## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`deepseek-v4.1-flash`, effort: `high`)_\n\nimplementation body"},
 {"body":"## [TESTING]\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_\n\ntesting body"},
-{"body":"## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`, effort: `high`)_\n\nreview body"},
+{"body":"## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`, effort: `high`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"},
 {"body":"## [LESSONS]\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_\n\n- The stage gate was untested. Encoded: test — scripts/test-workflow.sh stage gate"}]}
 JSON
 
@@ -1522,7 +2164,7 @@ cat > "$TMP_ROOT/issue-incomplete.json" <<'JSON'
 {"number":6,"title":"[t3-code] Add the issue workflow","state":"OPEN","comments":[
 {"body":"## [PLAN]\n\n_Contributor: human_\n\nplan body"},
 {"body":"## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimplementation body"},
-{"body":"## [REVIEW]\n\n_Contributor: human_\n\nreview body"}]}
+{"body":"## [REVIEW]\n\n_Contributor: human_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"}]}
 JSON
 
 cat > "$TMP_ROOT/issue-stuffed-single.json" <<'JSON'
@@ -1535,7 +2177,7 @@ cat > "$TMP_ROOT/issue-unattributed.json" <<'JSON'
 {"body":"## [PLAN]\n\nplan body without contributor"},
 {"body":"## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimplementation body"},
 {"body":"## [TESTING]\n\n_Contributor: human_\n\ntesting body"},
-{"body":"## [REVIEW]\n\n_Contributor: human_\n\nreview body"}]}
+{"body":"## [REVIEW]\n\n_Contributor: human_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"}]}
 JSON
 
 export AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-complete.json"
@@ -1564,7 +2206,7 @@ cat > "$TMP_ROOT/issue-ordered.json" <<'JSON'
 {"createdAt":"2026-01-01T10:00:00Z","body":"## [PLAN]\n\n_Contributor: human_\n\nplan"},
 {"createdAt":"2026-01-01T11:00:00Z","body":"## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
 {"createdAt":"2026-01-01T12:00:00Z","body":"## [TESTING]\n\n_Contributor: human_\n\ntest"},
-{"createdAt":"2026-01-01T13:00:00Z","body":"## [REVIEW]\n\n_Contributor: human_\n\nreview"},
+{"createdAt":"2026-01-01T13:00:00Z","body":"## [REVIEW]\n\n_Contributor: human_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"},
 {"createdAt":"2026-01-01T14:00:00Z","body":"## [LESSONS]\n\n_Contributor: human_\n\n- Guard the order. Encoded: test — scripts/test-workflow.sh stage order"}]}
 JSON
 
@@ -1575,7 +2217,7 @@ cat > "$TMP_ROOT/issue-review-first.json" <<'JSON'
 {"createdAt":"2026-01-01T10:00:00Z","body":"## [PLAN]\n\n_Contributor: human_\n\nplan"},
 {"createdAt":"2026-01-01T11:00:00Z","body":"## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
 {"createdAt":"2026-01-01T12:00:30Z","body":"## [TESTING]\n\n_Contributor: human_\n\ntest"},
-{"createdAt":"2026-01-01T12:00:00Z","body":"## [REVIEW]\n\n_Contributor: human_\n\nreview"},
+{"createdAt":"2026-01-01T12:00:00Z","body":"## [REVIEW]\n\n_Contributor: human_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"},
 {"createdAt":"2026-01-01T14:00:00Z","body":"## [LESSONS]\n\n_Contributor: human_\n\n- Guard the order. Encoded: test — scripts/test-workflow.sh stage order"}]}
 JSON
 
@@ -1585,7 +2227,7 @@ cat > "$TMP_ROOT/issue-partial-times.json" <<'JSON'
 {"createdAt":"2026-01-01T10:00:00Z","body":"## [PLAN]\n\n_Contributor: human_\n\nplan"},
 {"createdAt":"2026-01-01T09:59:00Z","body":"## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
 {"body":"## [TESTING]\n\n_Contributor: human_\n\ntest"},
-{"createdAt":"2026-01-01T13:00:00Z","body":"## [REVIEW]\n\n_Contributor: human_\n\nreview"},
+{"createdAt":"2026-01-01T13:00:00Z","body":"## [REVIEW]\n\n_Contributor: human_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"},
 {"createdAt":"2026-01-01T14:00:00Z","body":"## [LESSONS]\n\n_Contributor: human_\n\n- Guard the order. Encoded: test — scripts/test-workflow.sh stage order"}]}
 JSON
 
@@ -1647,7 +2289,7 @@ stages = [
     ("2026-01-01T10:00:00Z", "PLAN", "plan"),
     ("2026-01-01T11:00:00Z", "IMPLEMENTATION", "impl"),
     ("2026-01-01T12:00:00Z", "TESTING", "test"),
-    ("2026-01-01T13:00:00Z", "REVIEW", "review"),
+    ("2026-01-01T13:00:00Z", "REVIEW", "Verdict: APPROVED\nImportant: 0 · Nits: 1"),
     (lessons_time, "LESSONS", lessons),
 ]
 data = {"number": 6, "title": "[t3-code] Add the issue workflow", "state": "OPEN", "comments": []}
@@ -1665,7 +2307,7 @@ cat > "$TMP_ROOT/issue-no-lessons.json" <<'JSON'
 {"body":"## [PLAN]\n\n_Contributor: human_\n\nplan"},
 {"body":"## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
 {"body":"## [TESTING]\n\n_Contributor: human_\n\ntest"},
-{"body":"## [REVIEW]\n\n_Contributor: human_\n\nreview"}]}
+{"body":"## [REVIEW]\n\n_Contributor: human_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 1"}]}
 JSON
 
 AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-no-lessons.json"
@@ -1882,7 +2524,7 @@ expect_ok "gh-issue-workflow comment accepts a cheap implementer without the lin
 
 expect_ok "gh-issue-workflow comment still lets a coordinator post the plan stage" \
   run_in "$repo_coord" env AWK_UI_EVIDENCE_ENABLED=false \
-  "$ISSUE_WORKFLOW" comment 6 plan "Plan by the coordinator." \
+  "$ISSUE_WORKFLOW" comment 6 plan "$PLAN_BODY" \
   --agent claude --model claude-opus-5-5 --effort high
 
 expect_ok "an empty COORDINATOR_MODELS disables the comment tripwire" \
@@ -1894,10 +2536,6 @@ expect_ok "an empty COORDINATOR_MODELS disables the comment tripwire" \
 expect_ok "an empty AWK_COORDINATOR_MODELS disables the comment tripwire" \
   run_in "$repo_coord" env AWK_COORDINATOR_MODELS="" "$ISSUE_WORKFLOW" comment 6 implementation \
   "No tripwire through the environment." --agent claude --model claude-opus-5-5 --effort high
-
-expect_ok "an empty AQM_COORDINATOR_MODELS disables the comment tripwire" \
-  run_in "$repo_coord" env AQM_COORDINATOR_MODELS="" "$ISSUE_WORKFLOW" comment 6 implementation \
-  "No tripwire through the legacy environment." --agent claude --model claude-opus-5-5 --effort high
 
 expect_ok "gh-issue-workflow comment exempts --human from the coordinator tripwire" \
   run_in "$repo_coord" "$ISSUE_WORKFLOW" comment 6 implementation "The human did this." --human
@@ -1917,7 +2555,7 @@ stages = [
     ("2026-01-01T10:00:00Z", "PLAN", "_Contributor: human_", "plan"),
     ("2026-01-01T11:00:00Z", "IMPLEMENTATION", contributor, impl_body),
     ("2026-01-01T12:00:00Z", "TESTING", "_Contributor: human_", "test"),
-    ("2026-01-01T13:00:00Z", "REVIEW", "_Contributor: human_", "review"),
+    ("2026-01-01T13:00:00Z", "REVIEW", "_Contributor: human_", "Verdict: APPROVED\nImportant: 0 · Nits: 1"),
     (
         "2026-01-01T14:00:00Z",
         "LESSONS",
@@ -2017,6 +2655,185 @@ export AWK_GH_ISSUE_JSON
 expect_ok "gh-issue-workflow verify exempts a human [IMPLEMENTATION]" \
   run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
 
+# --- review gate: latest review APPROVED, Important 0, different model ------
+
+write_review_issue() {
+  _rv_path=$1
+  _rv_impl=$2
+  _rv_review_contributor=$3
+  _rv_review_body=$4
+  python3 - "$_rv_path" "$_rv_impl" "$_rv_review_contributor" "$_rv_review_body" <<'PY'
+import json
+import sys
+
+path, impl_contributor, review_contributor, review_body = sys.argv[1:5]
+stages = [
+    ("2026-01-01T10:00:00Z", "PLAN", "_Contributor: human_", "plan"),
+    ("2026-01-01T11:00:00Z", "IMPLEMENTATION", impl_contributor, "impl"),
+    ("2026-01-01T12:00:00Z", "TESTING", "_Contributor: human_", "test"),
+    ("2026-01-01T13:00:00Z", "REVIEW", review_contributor, review_body),
+    (
+        "2026-01-01T14:00:00Z",
+        "LESSONS",
+        "_Contributor: human_",
+        "- Guard the review gate. Encoded: test — scripts/test-workflow.sh review gate",
+    ),
+]
+data = {"number": 6, "title": "[t3-code] Add the issue workflow", "state": "OPEN", "comments": []}
+for when, stage, contributor_line, body in stages:
+    data["comments"].append(
+        {"createdAt": when, "body": "## [%s]\n\n%s\n\n%s" % (stage, contributor_line, body)}
+    )
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle)
+PY
+}
+
+impl_worker='_Contributor: `opencode` (`deepseek-v4.1-flash`, effort: `high`)_'
+review_author='_Contributor: `grok` (`grok-4.7`, effort: `high`)_'
+
+write_review_issue "$TMP_ROOT/issue-review-approved.json" "$impl_worker" "$review_author" \
+  "Verdict: APPROVED
+Important: 0 · Nits: 1"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-approved.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts an approved non-author review" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_review_issue "$TMP_ROOT/issue-review-changes.json" "$impl_worker" "$review_author" \
+  "Verdict: CHANGES REQUESTED
+Important: 0 · Nits: 2"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-changes.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses a latest review of CHANGES REQUESTED" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq 'comment' "$TMP_ROOT/last.err" && grep -Fq 'Verdict: APPROVED' "$TMP_ROOT/last.err"; then
+  ok "the review refusal says what to post"
+else
+  no "the review refusal says what to post" "stderr: $(last_error)"
+fi
+
+write_review_issue "$TMP_ROOT/issue-review-important.json" "$impl_worker" "$review_author" \
+  "Verdict: APPROVED
+Important: 2 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-important.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses an APPROVED review with Important > 0" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq 'Important: 2' "$TMP_ROOT/last.err"; then
+  ok "the Important refusal names the count"
+else
+  no "the Important refusal names the count" "stderr: $(last_error)"
+fi
+
+write_review_issue "$TMP_ROOT/issue-review-same-model.json" "$impl_worker" \
+  '_Contributor: `opencode2` (`deepseek-v4.1-flash`, effort: `high`)_' \
+  "Verdict: APPROVED
+Important: 0 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-same-model.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses a review from the implementer model" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq 'deepseek-v4.1-flash' "$TMP_ROOT/last.err"; then
+  ok "the same-model refusal names the model"
+else
+  no "the same-model refusal names the model" "stderr: $(last_error)"
+fi
+
+write_review_issue "$TMP_ROOT/issue-review-provider.json" \
+  '_Contributor: `opencode` (`opencode-go/deepseek-v4.1-flash`, effort: `high`)_' \
+  '_Contributor: `grok` (`deepseek-v4.1-flash`)_' \
+  "Verdict: APPROVED
+Important: 0 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-provider.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses a provider-prefixed variant of the implementer model" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_review_issue "$TMP_ROOT/issue-review-effort.json" \
+  '_Contributor: `antigravity` (`gemini-4-hydrogen-high`, effort: `high`)_' \
+  '_Contributor: `claude` (`gemini-4-hydrogen-medium`, effort: `medium`)_' \
+  "Verdict: APPROVED
+Important: 0 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-effort.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses an effort-suffixed variant of the implementer model" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_review_issue "$TMP_ROOT/issue-review-provider-other.json" \
+  '_Contributor: `opencode` (`opencode-go/deepseek-v4.1-flash`, effort: `high`)_' \
+  '_Contributor: `antigravity` (`gemini-4-neon`, effort: `medium`)_' \
+  "Verdict: APPROVED
+Important: 0 · Nits: 1"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-provider-other.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify accepts a provider-prefixed implementer with another model" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+write_review_issue "$TMP_ROOT/issue-review-impl-no-model.json" \
+  '_Contributor: opencode_' "$review_author" \
+  "Verdict: APPROVED
+Important: 0 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-impl-no-model.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses an implementation with no parseable model" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq '[IMPLEMENTATION]' "$TMP_ROOT/last.err"; then
+  ok "the unparseable-model refusal names the [IMPLEMENTATION] stage"
+else
+  no "the unparseable-model refusal names the [IMPLEMENTATION] stage" "stderr: $(last_error)"
+fi
+
+write_review_issue "$TMP_ROOT/issue-review-review-no-model.json" "$impl_worker" \
+  '_Contributor: opencode_' \
+  "Verdict: APPROVED
+Important: 0 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-review-no-model.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify refuses a review with no parseable model" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+if grep -Fq '[REVIEW]' "$TMP_ROOT/last.err"; then
+  ok "the unparseable-model refusal names the [REVIEW] stage"
+else
+  no "the unparseable-model refusal names the [REVIEW] stage" "stderr: $(last_error)"
+fi
+
+write_review_issue "$TMP_ROOT/issue-review-human.json" "$impl_worker" "_Contributor: human_" \
+  "Verdict: APPROVED
+Important: 0 · Nits: 0"
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-human.json"
+export AWK_GH_ISSUE_JSON
+expect_ok "gh-issue-workflow verify exempts a human review from the non-author model check" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
+# The latest [REVIEW] decides: an older APPROVED does not rescue a newer one.
+python3 - "$TMP_ROOT/issue-review-latest.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "number": 6,
+            "title": "[t3-code] Add the issue workflow",
+            "state": "OPEN",
+            "comments": [
+                {"createdAt": "2026-01-01T10:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+                {"createdAt": "2026-01-01T11:00:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`deepseek-v4.1-flash`)_\n\nimpl"},
+                {"createdAt": "2026-01-01T12:00:00Z", "body": "## [TESTING]\n\n_Contributor: human_\n\ntest"},
+                {"createdAt": "2026-01-01T13:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 0"},
+                {"createdAt": "2026-01-01T13:30:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nVerdict: CHANGES REQUESTED\nImportant: 1 · Nits: 0"},
+                {"createdAt": "2026-01-01T14:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\n- Guard the review gate. Encoded: test — scripts/test-workflow.sh review gate"},
+            ],
+        },
+        handle,
+    )
+PY
+AWK_GH_ISSUE_JSON="$TMP_ROOT/issue-review-latest.json"
+export AWK_GH_ISSUE_JSON
+expect_fail "gh-issue-workflow verify checks the latest [REVIEW], not an older approval" \
+  run_in "$repo_coord" env AWK_UI_EVIDENCE_ROOT="$repo_coord" "$ISSUE_WORKFLOW" verify 6
+
 printf '\n== scripts/gh-triage.py ==\n'
 
 repo_triage=$(new_repo triage) || {
@@ -2036,6 +2853,9 @@ now = datetime.datetime.now(datetime.timezone.utc)
 def ts(minutes_ago: int) -> str:
     return (now - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+import os
+owner = {"login": os.environ.get("STUB_LOGIN", "deji")}
+stranger = {"login": "stranger"}
 issues = [
     {
         "number": 10,
@@ -2044,7 +2864,8 @@ issues = [
         "createdAt": ts(120),
         "url": "https://github.invalid/example/repo/issues/10",
         "labels": [],
-        "comments": [{"createdAt": ts(100), "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"}],
+        "author": owner,
+        "comments": [{"createdAt": ts(100), "authorAssociation": "OWNER", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"}],
     },
     {
         "number": 11,
@@ -2053,6 +2874,7 @@ issues = [
         "createdAt": ts(2),
         "url": "https://github.invalid/example/repo/issues/11",
         "labels": [],
+        "author": owner,
         "comments": [],
     },
     {
@@ -2062,6 +2884,7 @@ issues = [
         "createdAt": ts(90),
         "url": "https://github.invalid/example/repo/issues/12",
         "labels": [{"name": "triaging"}],
+        "author": owner,
         "comments": [],
     },
     {
@@ -2071,8 +2894,9 @@ issues = [
         "createdAt": ts(80),
         "url": "https://github.invalid/example/repo/issues/13",
         "labels": [{"name": "needs-info"}],
+        "author": owner,
         "comments": [
-            {"createdAt": ts(70), "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"}
+            {"createdAt": ts(70), "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"}
         ],
     },
     {
@@ -2082,9 +2906,10 @@ issues = [
         "createdAt": ts(60),
         "url": "https://github.invalid/example/repo/issues/14",
         "labels": [{"name": "needs-info"}],
+        "author": owner,
         "comments": [
-            {"createdAt": ts(50), "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"},
-            {"createdAt": ts(30), "body": "Here are the steps and files."},
+            {"createdAt": ts(50), "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"},
+            {"createdAt": ts(30), "authorAssociation": "OWNER", "body": "Here are the steps and files."},
         ],
     },
     {
@@ -2094,6 +2919,7 @@ issues = [
         "createdAt": ts(150),
         "url": "https://github.invalid/example/repo/issues/15",
         "labels": [],
+        "author": owner,
         "comments": [],
     },
     {
@@ -2103,6 +2929,7 @@ issues = [
         "createdAt": ts(30),
         "url": "https://github.invalid/example/repo/issues/16",
         "labels": [{"name": "priority"}],
+        "author": owner,
         "comments": [],
     },
     {
@@ -2112,6 +2939,7 @@ issues = [
         "createdAt": ts(200),
         "url": "https://github.invalid/example/repo/issues/17",
         "labels": [{"name": "pattern"}],
+        "author": owner,
         "comments": [],
     },
     {
@@ -2121,10 +2949,56 @@ issues = [
         "createdAt": ts(190),
         "url": "https://github.invalid/example/repo/issues/18",
         "labels": [{"name": "parked"}, {"name": "needs-info"}],
+        "author": owner,
         "comments": [
-            {"createdAt": ts(50), "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"},
-            {"createdAt": ts(30), "body": "Owner reply after needs-info."},
+            {"createdAt": ts(50), "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"},
+            {"createdAt": ts(30), "authorAssociation": "OWNER", "body": "Owner reply after needs-info."},
         ],
+    },
+    {
+        "number": 19,
+        "title": "Stranger issue",
+        "state": "OPEN",
+        "createdAt": ts(145),
+        "url": "https://github.invalid/example/repo/issues/19",
+        "labels": [],
+        "author": stranger,
+        "comments": [],
+    },
+    {
+        "number": 20,
+        "title": "Owner needs-info with stranger reply",
+        "state": "OPEN",
+        "createdAt": ts(175),
+        "url": "https://github.invalid/example/repo/issues/20",
+        "labels": [{"name": "needs-info"}],
+        "author": owner,
+        "comments": [
+            {"createdAt": ts(100), "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nPlease clarify.\n\n_Contributor: `t3-code` (`gemini-4-neon`, effort: `high`)_"},
+            {"createdAt": ts(20), "authorAssociation": "NONE", "author": stranger, "body": "Stranger reply should not requeue."},
+        ],
+    },
+    {
+        "number": 21,
+        "title": "Owner issue with stranger plan",
+        "state": "OPEN",
+        "createdAt": ts(155),
+        "url": "https://github.invalid/example/repo/issues/21",
+        "labels": [],
+        "author": owner,
+        "comments": [
+            {"createdAt": ts(100), "authorAssociation": "NONE", "author": stranger, "body": "## [PLAN]\n\n_Contributor: human_\n\nstranger plan"},
+        ],
+    },
+    {
+        "number": 22,
+        "title": "Trusted guest issue",
+        "state": "OPEN",
+        "createdAt": ts(170),
+        "url": "https://github.invalid/example/repo/issues/22",
+        "labels": [],
+        "author": {"login": "trusted-guest"},
+        "comments": [],
     },
 ]
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
@@ -2135,6 +3009,7 @@ PY
 
 export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/triage-list.json"
 export AWK_GH_LABEL_LIST_JSON="$TMP_ROOT/triage-labels.json"
+cp "$repo_triage/.agent-workflow.conf" "$TMP_ROOT/triage-conf.orig"
 : > "$AWK_GH_LOG"
 expect_ok "gh-triage queue prints eligible issues with priority first" \
   run_in "$repo_triage" "$TRIAGE" queue
@@ -2146,11 +3021,62 @@ assert_log_contains "gh-triage queue creates missing pattern label" "label creat
 assert_log_contains "gh-triage queue creates missing duplicate label" "label create duplicate"
 
 queue_numbers=$(python3 -c 'import json,sys; print(",".join(str(r["number"]) for r in json.load(open(sys.argv[1]))))' "$TMP_ROOT/last.out")
-if [ "$queue_numbers" = "16,15,14" ]; then
+if [ "$queue_numbers" = "16,21,15" ]; then
   ok "gh-triage queue filters ineligible issues and orders priority then oldest"
 else
   no "gh-triage queue filters ineligible issues and orders priority then oldest" "got: $queue_numbers"
 fi
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage queue works with an explicit --limit" \
+  run_in "$repo_triage" "$TRIAGE" queue --limit 10
+if grep -Fq '"number": 15' "$TMP_ROOT/last.out"; then
+  ok "gh-triage queue keeps an issue from the owner"
+else
+  no "gh-triage queue keeps an issue from the owner" "$(head -c 300 "$TMP_ROOT/last.out")"
+fi
+assert_out_lacks "gh-triage queue skips an issue from an untrusted author" '"number": 19'
+assert_out_lacks "gh-triage queue ignores an untrusted comment when deciding to requeue" '"number": 20'
+if grep -Fq '"number": 21' "$TMP_ROOT/last.out"; then
+  ok "gh-triage queue ignores a [PLAN] posted by an untrusted author"
+else
+  no "gh-triage queue ignores a [PLAN] posted by an untrusted author" "$(head -c 300 "$TMP_ROOT/last.out")"
+fi
+assert_out_lacks "gh-triage queue ignores issues not in TRIAGE_TRUSTED_AUTHORS" '"number": 22'
+
+printf 'TRIAGE_TRUSTED_AUTHORS="trusted-guest"\n' >> "$repo_triage/.agent-workflow.conf"
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage queue trusts logins in TRIAGE_TRUSTED_AUTHORS" \
+  run_in "$repo_triage" "$TRIAGE" queue --limit 10
+if grep -Fq '"number": 22' "$TMP_ROOT/last.out"; then
+  ok "gh-triage queue includes an issue from TRIAGE_TRUSTED_AUTHORS"
+else
+  no "gh-triage queue includes an issue from TRIAGE_TRUSTED_AUTHORS" "$(head -c 300 "$TMP_ROOT/last.out")"
+fi
+cp "$TMP_ROOT/triage-conf.orig" "$repo_triage/.agent-workflow.conf"
+
+sed 's/^OWNER_LOGIN=".*"$/OWNER_LOGIN=""/' "$TMP_ROOT/triage-conf.orig" > "$repo_triage/.agent-workflow.conf"
+: > "$AWK_GH_LOG"
+expect_exit 1 "gh-triage queue fails closed when the owner login cannot resolve" \
+  run_in "$repo_triage" "$TRIAGE" queue
+if grep -Fq "[FAIL]" "$TMP_ROOT/last.err" && grep -Fiq "owner" "$TMP_ROOT/last.err"; then
+  ok "gh-triage queue names the unresolved owner login"
+else
+  no "gh-triage queue names the unresolved owner login" "$(head -c 300 "$TMP_ROOT/last.err")"
+fi
+assert_log_lacks "gh-triage queue fails closed before creating labels" "label create"
+printf '{"owner":{"login":"%s"}}\n' "$STUB_LOGIN" > "$TMP_ROOT/repo-owner.json"
+export AWK_GH_REPO_OWNER_JSON="$TMP_ROOT/repo-owner.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage queue falls back to gh repo view owner when OWNER_LOGIN is empty" \
+  run_in "$repo_triage" "$TRIAGE" queue --limit 10
+if grep -Fq '"number": 15' "$TMP_ROOT/last.out" && ! grep -Fq '"number": 19' "$TMP_ROOT/last.out"; then
+  ok "gh-triage queue applies the resolved owner login"
+else
+  no "gh-triage queue applies the resolved owner login" "$(head -c 300 "$TMP_ROOT/last.out")"
+fi
+unset AWK_GH_REPO_OWNER_JSON
+cp "$TMP_ROOT/triage-conf.orig" "$repo_triage/.agent-workflow.conf"
 unset AWK_GH_ISSUE_LIST_JSON AWK_GH_LABEL_LIST_JSON
 
 python3 - "$TMP_ROOT/triage-parked-list.json" "$TMP_ROOT/triage-parked-timeline.tsv" <<'PY'
@@ -2168,10 +3094,11 @@ issues = [
         "title": "synthetic parked one",
         "state": "OPEN",
         "url": "https://github.invalid/example/repo/issues/30",
+        "author": {"login": "example"},
         "labels": [{"name": "parked"}],
         "comments": [
-            {"createdAt": ts(5), "body": "Reparked after a release.\n\nUnpark when: synthetic newer condition\n"},
-            {"createdAt": ts(60), "body": "Parked at first.\n\nUnpark when: synthetic older condition"},
+            {"createdAt": ts(5), "authorAssociation": "OWNER", "body": "Reparked after a release.\n\nUnpark when: synthetic newer condition\n"},
+            {"createdAt": ts(60), "authorAssociation": "MEMBER", "body": "Parked at first.\n\nUnpark when: synthetic older condition"},
         ],
     },
     {
@@ -2179,8 +3106,9 @@ issues = [
         "title": "synthetic parked two",
         "state": "OPEN",
         "url": "https://github.invalid/example/repo/issues/31",
+        "author": {"login": "example"},
         "labels": [{"name": "parked"}],
-        "comments": [{"createdAt": ts(10), "body": "No condition recorded here."}],
+        "comments": [{"createdAt": ts(10), "authorAssociation": "OWNER", "body": "No condition recorded here."}],
     },
     {
         "number": 32,
@@ -2188,6 +3116,27 @@ issues = [
         "state": "OPEN",
         "url": "https://github.invalid/example/repo/issues/32",
         "labels": [{"name": "bug"}],
+        "comments": [],
+    },
+    {
+        "number": 33,
+        "title": "synthetic parked with stranger condition",
+        "state": "OPEN",
+        "url": "https://github.invalid/example/repo/issues/33",
+        "author": {"login": "example"},
+        "labels": [{"name": "parked"}],
+        "comments": [
+            {"createdAt": ts(20), "authorAssociation": "OWNER", "body": "Unpark when: synthetic owner condition"},
+            {"createdAt": ts(5), "authorAssociation": "NONE", "author": {"login": "stranger"}, "body": "Unpark when: synthetic stranger condition"},
+        ],
+    },
+    {
+        "number": 34,
+        "title": "synthetic stranger parked title",
+        "state": "OPEN",
+        "url": "https://github.invalid/example/repo/issues/34",
+        "author": {"login": "stranger"},
+        "labels": [{"name": "parked"}],
         "comments": [],
     },
 ]
@@ -2207,6 +3156,11 @@ expect_ok "gh-triage parked lists open parked issues with days parked" \
 assert_out_contains "gh-triage parked uses the newest parked event" "example/repo#30  parked 40d"
 assert_out_contains "gh-triage parked takes the newest Unpark when condition" "Unpark when: synthetic newer condition"
 assert_out_contains "gh-triage parked marks an issue with no condition" "no unpark condition"
+assert_out_contains "gh-triage parked ignores an untrusted Unpark when comment" "Unpark when: synthetic owner condition"
+assert_out_lacks "gh-triage parked never prints an untrusted Unpark when condition" "synthetic stranger condition"
+assert_out_lacks "gh-triage parked never prints an untrusted issue title" "synthetic stranger parked title"
+assert_out_contains "gh-triage parked marks an untrusted issue title as omitted" "[issue from untrusted author @stranger omitted]"
+assert_out_contains "gh-triage parked still prints a trusted issue title" "synthetic parked one"
 if grep -Fq "example/repo#32" "$TMP_ROOT/last.out"; then
   no "gh-triage parked excludes issues without the parked label" "stdout lists example/repo#32"
 else
@@ -2225,12 +3179,14 @@ import sys
 
 rows = json.load(open(sys.argv[1]))
 by_number = {row["number"]: row for row in rows}
-assert len(rows) == 2, rows
+assert len(rows) == 4, rows
+assert by_number[34]["title"] == "[issue from untrusted author @stranger omitted]", by_number[34]
 assert all(row["repo"] == "example/repo" for row in rows), rows
 assert by_number[30]["days_parked"] == 40, by_number[30]
 assert by_number[30]["unpark_when"] == "Unpark when: synthetic newer condition", by_number[30]
 assert by_number[31]["days_parked"] == 40, by_number[31]
 assert by_number[31]["unpark_when"] is None, by_number[31]
+assert by_number[33]["unpark_when"] == "Unpark when: synthetic owner condition", by_number[33]
 PY
 then
   ok "gh-triage parked --json reports days parked and a null condition"
@@ -2272,7 +3228,51 @@ else
 fi
 unset AWK_GH_TIMELINE_TSV AWK_GH_ISSUE_LIST_JSON
 
-python3 - "$TMP_ROOT/triage-ineligible.json" "$TMP_ROOT/triage-answered.json" "$TMP_ROOT/triage-claimed.json" "$TMP_ROOT/triage-parked.json" <<'PY'
+python3 - "$TMP_ROOT/triage-search.json" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(
+        [
+            {
+                "number": 60,
+                "title": "Trusted search result",
+                "state": "OPEN",
+                "url": "https://github.invalid/example/repo/issues/60",
+                "author": {"login": os.environ.get("STUB_LOGIN", "deji")},
+                "labels": [],
+            },
+            {
+                "number": 61,
+                "title": "Stranger search secret",
+                "state": "OPEN",
+                "url": "https://github.invalid/example/repo/issues/61",
+                "author": {"login": "stranger"},
+                "labels": [],
+            },
+            {
+                "number": 62,
+                "title": "Missing author search secret",
+                "state": "OPEN",
+                "url": "https://github.invalid/example/repo/issues/62",
+                "labels": [],
+            },
+        ],
+        handle,
+    )
+PY
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/triage-search.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage search lists trusted issues" \
+  run_in "$repo_triage" "$TRIAGE" search keywords
+assert_out_contains "gh-triage search keeps a trusted issue" "#60 [OPEN] Trusted search result"
+assert_out_lacks "gh-triage search omits an untrusted issue" "Stranger search secret"
+assert_out_lacks "gh-triage search omits an issue with no author" "Missing author search secret"
+unset AWK_GH_ISSUE_LIST_JSON
+
+python3 - "$TMP_ROOT/triage-ineligible.json" "$TMP_ROOT/triage-answered.json" "$TMP_ROOT/triage-claimed.json" "$TMP_ROOT/triage-parked.json" "$TMP_ROOT/triage-stranger.json" "$TMP_ROOT/triage-owner-stranger-plan.json" <<'PY'
 import datetime
 import json
 import sys
@@ -2280,6 +3280,8 @@ import sys
 now = datetime.datetime.now(datetime.timezone.utc)
 ts = (now - datetime.timedelta(minutes=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+import os
+owner = {"login": os.environ.get("STUB_LOGIN", "deji")}
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(
         {
@@ -2288,8 +3290,9 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
             "state": "OPEN",
             "createdAt": ts,
             "labels": [{"name": "needs-info"}],
+            "author": owner,
             "comments": [
-                {"createdAt": ts, "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"}
+                {"createdAt": ts, "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"}
             ],
         },
         handle,
@@ -2302,9 +3305,10 @@ with open(sys.argv[2], "w", encoding="utf-8") as handle:
             "state": "OPEN",
             "createdAt": ts,
             "labels": [{"name": "needs-info"}],
+            "author": owner,
             "comments": [
-                {"createdAt": ts, "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"},
-                {"createdAt": ts, "body": "Owner reply."},
+                {"createdAt": ts, "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"},
+                {"createdAt": ts, "authorAssociation": "OWNER", "body": "Owner reply."},
             ],
         },
         handle,
@@ -2317,6 +3321,7 @@ with open(sys.argv[3], "w", encoding="utf-8") as handle:
             "state": "OPEN",
             "createdAt": ts,
             "labels": [{"name": "triaging"}],
+            "author": owner,
             "comments": [],
         },
         handle,
@@ -2329,9 +3334,38 @@ with open(sys.argv[4], "w", encoding="utf-8") as handle:
             "state": "OPEN",
             "createdAt": ts,
             "labels": [{"name": "parked"}, {"name": "needs-info"}],
+            "author": owner,
             "comments": [
-                {"createdAt": ts, "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"},
-                {"createdAt": ts, "body": "Owner reply."},
+                {"createdAt": ts, "authorAssociation": "OWNER", "body": "## [TRIAGE] needs-info\n\nQuestion?\n\n_Contributor: `t3-code` (`gemini-4-neon`)_"},
+                {"createdAt": ts, "authorAssociation": "OWNER", "body": "Owner reply."},
+            ],
+        },
+        handle,
+    )
+with open(sys.argv[5], "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "number": 40,
+            "title": "Stranger issue",
+            "state": "OPEN",
+            "createdAt": ts,
+            "labels": [],
+            "author": {"login": "stranger"},
+            "comments": [],
+        },
+        handle,
+    )
+with open(sys.argv[6], "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "number": 41,
+            "title": "Owner issue with stranger plan",
+            "state": "OPEN",
+            "createdAt": ts,
+            "labels": [],
+            "author": owner,
+            "comments": [
+                {"createdAt": ts, "authorAssociation": "NONE", "author": {"login": "stranger"}, "body": "## [PLAN]\n\n_Contributor: human_\n\nstranger plan"},
             ],
         },
         handle,
@@ -2349,6 +3383,77 @@ export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-parked.json"
 expect_exit 2 "gh-triage claim exits 2 on a parked issue" \
   run_in "$repo_triage" "$TRIAGE" claim 18
 assert_log_lacks "gh-triage claim leaves a parked issue unchanged" "issue edit"
+
+export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-stranger.json"
+: > "$AWK_GH_LOG"
+expect_exit 2 "gh-triage claim exits 2 on an issue from an untrusted author" \
+  run_in "$repo_triage" "$TRIAGE" claim 40
+assert_log_lacks "gh-triage claim leaves an untrusted issue unchanged" "issue edit"
+
+export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-owner-stranger-plan.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage claim ignores a [PLAN] posted by an untrusted author" \
+  run_in "$repo_triage" "$TRIAGE" claim 41
+assert_log_contains "gh-triage claim claims an owner issue despite an untrusted plan" "issue edit 41 --add-label triaging"
+
+python3 - "$TMP_ROOT/triage-view-trusted.json" "$TMP_ROOT/triage-view-stranger.json" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "number": 50,
+            "title": "Owner issue title",
+            "body": "Owner issue body.",
+            "state": "OPEN",
+            "labels": [{"name": "bug"}],
+            "author": {"login": os.environ.get("STUB_LOGIN", "deji")},
+            "comments": [
+                {"author": {"login": os.environ.get("STUB_LOGIN", "deji")}, "authorAssociation": "OWNER", "createdAt": "2026-01-01T10:00:00Z", "body": "Trusted comment body."},
+                {"author": {"login": "stranger"}, "authorAssociation": "NONE", "createdAt": "2026-01-01T11:00:00Z", "body": "Stranger comment secret."},
+                {"author": {"login": "stranger"}, "createdAt": "2026-01-01T12:00:00Z", "body": "Missing association secret."},
+            ],
+        },
+        handle,
+    )
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "number": 51,
+            "title": "Stranger issue title",
+            "body": "Stranger issue body secret.",
+            "state": "OPEN",
+            "labels": [{"name": "needs-info"}, {"name": "bug"}],
+            "author": {"login": "stranger"},
+            "comments": [
+                {"author": {"login": "stranger"}, "authorAssociation": "NONE", "createdAt": "2026-01-01T11:00:00Z", "body": "Stranger untrusted comment secret."},
+            ],
+        },
+        handle,
+    )
+PY
+export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-view-trusted.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-triage view prints a trusted issue" \
+  run_in "$repo_triage" "$TRIAGE" view 50
+assert_out_contains "gh-triage view prints the issue title" "Owner issue title"
+assert_out_contains "gh-triage view prints the issue body" "Owner issue body."
+assert_out_contains "gh-triage view prints a trusted comment" "Trusted comment body."
+assert_out_contains "gh-triage view replaces an untrusted comment body" "[comment from untrusted author @stranger omitted]"
+assert_out_lacks "gh-triage view omits an untrusted comment body" "Stranger comment secret."
+assert_out_lacks "gh-triage view omits a comment with no association" "Missing association secret."
+
+export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-view-stranger.json"
+: > "$AWK_GH_LOG"
+expect_exit 2 "gh-triage view exits 2 on an untrusted issue" \
+  run_in "$repo_triage" "$TRIAGE" view 51
+assert_out_contains "gh-triage view omits an untrusted issue body" "[issue from untrusted author @stranger omitted]"
+assert_out_contains "gh-triage view shows an untrusted issue number and labels" "#51 labels: needs-info, bug"
+assert_out_lacks "gh-triage view omits an untrusted issue title" "Stranger issue title"
+assert_out_lacks "gh-triage view omits an untrusted issue body text" "Stranger issue body secret."
+assert_out_lacks "gh-triage view omits an untrusted issue comment" "Stranger untrusted comment secret."
 
 export AWK_GH_ISSUE_JSON="$TMP_ROOT/triage-answered.json"
 : > "$AWK_GH_LOG"
@@ -2409,15 +3514,31 @@ none found
 ### Files
 - scripts/gh-triage.py
 
-### Steps
+### Order
 1. Work on a branch and edit scripts/gh-triage.py.
 
-### Verification
+### Risks
+- Low: a single template and helper change.
+
+### Proof
 ./scripts/test-workflow.sh
 
 ### Shift-left guardrail
 Add an offline test case in scripts/test-workflow.sh.
 MD
+awk '/^### Order$/{skip=1; next} /^### /{skip=0} !skip' \
+  "$TMP_ROOT/plan-good.md" > "$TMP_ROOT/plan-no-order.md"
+: > "$AWK_GH_LOG"
+expect_fail "gh-triage finish ready rejects a plan missing ### Order" \
+  run_in "$repo_triage" "$TRIAGE" finish ready 14 \
+  --body-file "$TMP_ROOT/plan-no-order.md" --agent t3-code --model gemini-4-neon --effort high
+assert_log_lacks "gh-triage finish ready does not post a plan missing ### Order" "issue comment"
+if grep -Fq 'plan is missing required section heading(s)' "$TMP_ROOT/last.err"; then
+  ok "gh-triage finish ready names the missing section heading itself"
+else
+  no "gh-triage finish ready names the missing section heading itself" "stderr: $(last_error)"
+fi
+
 : > "$AWK_GH_LOG"
 expect_ok "gh-triage finish ready posts through gh-issue-workflow.sh and clears triaging" \
   run_in "$repo_triage" "$TRIAGE" finish ready 14 \
@@ -2486,6 +3607,7 @@ assert_log_contains "gh-triage release removes triaging" "issue edit 14 --remove
 
 python3 - "$TMP_ROOT/triage-planned.json" <<'PY'
 import json
+import os
 import sys
 
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
@@ -2495,7 +3617,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
             "title": "Already planned",
             "state": "OPEN",
             "labels": [{"name": "triaging"}],
-            "comments": [{"body": "## [PLAN]\n\n_Contributor: human_\n\nplan"}],
+            "author": {"login": os.environ.get("STUB_LOGIN", "deji")},
+            "comments": [{"body": "## [PLAN]\n\n_Contributor: human_\n\nplan", "authorAssociation": "OWNER"}],
         },
         handle,
     )
@@ -2506,6 +3629,136 @@ expect_exit 2 "gh-triage release skips when a ## [PLAN] already exists" \
   run_in "$repo_triage" "$TRIAGE" release 14
 assert_log_lacks "gh-triage release leaves issue unchanged when plan exists" "issue edit"
 unset AWK_GH_ISSUE_JSON
+
+printf '\n== .githooks/pre-commit and .githooks/pre-push (NUL-safe diff scan) ==\n'
+
+assert_err_contains() {
+  if grep -Fq -e "$2" "$TMP_ROOT/last.err"; then
+    ok "$1"
+  else
+    no "$1" "stderr does not contain: $2 — $(last_error)"
+  fi
+}
+
+install_repo_hooks() {
+  _h_repo=$1
+  mkdir -p "$_h_repo/.githooks"
+  cp "$REPO_ROOT/.githooks/commit-msg" "$_h_repo/.githooks/commit-msg"
+  cp "$REPO_ROOT/.githooks/pre-commit" "$_h_repo/.githooks/pre-commit"
+  cp "$REPO_ROOT/.githooks/pre-push" "$_h_repo/.githooks/pre-push"
+  chmod +x "$_h_repo/.githooks/commit-msg" "$_h_repo/.githooks/pre-commit" "$_h_repo/.githooks/pre-push"
+}
+
+write_nul_blob() {
+  python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 9000 + b"\x00" + sys.argv[1].encode("utf-8") + b"\n")' "$2" > "$1"
+}
+
+repo_pc_nul=$(new_repo pre-commit-nul) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pc_nul"
+
+# a. Repro from deji/agent-evals#41: a.md has a local home path, b.md has NUL after byte 8000.
+printf '/%s/%s\n' 'Users' 'alice' > "$repo_pc_nul/a.md"
+write_nul_blob "$repo_pc_nul/b.md" ""
+run_in "$repo_pc_nul" git add a.md b.md
+expect_fail "pre-commit refuses staged local home path alongside file with NUL after byte 8000" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit NUL repro reports local home path refusal" \
+  "pre-commit: detected potential secret, private key, token, or private local home path"
+run_in "$repo_pc_nul" git reset -q HEAD -- a.md b.md
+rm -f "$repo_pc_nul/a.md" "$repo_pc_nul/b.md"
+
+# b. Merge-conflict marker bypass (step 3) alongside NUL after byte 8000.
+printf '%s HEAD\n' '<<<<<<<' > "$repo_pc_nul/a.md"
+write_nul_blob "$repo_pc_nul/b.md" ""
+run_in "$repo_pc_nul" git add a.md b.md
+expect_fail "pre-commit refuses staged conflict marker alongside file with NUL after byte 8000" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit NUL conflict test reports conflict marker refusal" \
+  "pre-commit: detected unresolved Git merge conflict markers"
+run_in "$repo_pc_nul" git reset -q HEAD -- a.md b.md
+rm -f "$repo_pc_nul/a.md" "$repo_pc_nul/b.md"
+
+# c. Non-synthetic email bypass (step 4b) alongside NUL after byte 8000.
+printf '%s@%s.%s\n' 'real' 'person' 'org' > "$repo_pc_nul/a.md"
+write_nul_blob "$repo_pc_nul/b.md" ""
+run_in "$repo_pc_nul" git add a.md b.md
+expect_fail "pre-commit refuses staged non-synthetic email alongside file with NUL after byte 8000" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit NUL email test reports non-synthetic email refusal" \
+  "pre-commit: detected non-synthetic email address in staged changes:"
+run_in "$repo_pc_nul" git reset -q HEAD -- a.md b.md
+rm -f "$repo_pc_nul/a.md" "$repo_pc_nul/b.md"
+
+# d. Same-line payload after NUL byte past byte 8000.
+_nul_home=$(printf '/%s/%s' 'Users' 'alice')
+write_nul_blob "$repo_pc_nul/b.md" "$_nul_home"
+run_in "$repo_pc_nul" git add b.md
+expect_fail "pre-commit refuses local home path appearing after NUL byte on the same line" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit same-line post-NUL test reports local home path refusal" \
+  "pre-commit: detected potential secret, private key, token, or private local home path"
+run_in "$repo_pc_nul" git reset -q HEAD -- b.md
+rm -f "$repo_pc_nul/b.md"
+
+# e. Benign control: NUL after byte 8000 + clean text, plus synthetic email followed by NUL + extra.
+python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 9000 + b"\x00clean text\nuser@example.test\x00extra\n")' > "$repo_pc_nul/b.md"
+run_in "$repo_pc_nul" git add b.md
+expect_ok "pre-commit accepts clean file with NUL after byte 8000 and synthetic email before NUL" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+run_in "$repo_pc_nul" git reset -q HEAD -- b.md
+rm -f "$repo_pc_nul/b.md"
+
+# f. pre-push bypass: commit 00-nul.md (9000 x + NUL) + z-leak.md (local home path) with --no-verify.
+#    00-nul.md sorts before z-leak.md so shells that truncate $(...) at NUL drop z-leak.md too.
+repo_pp_nul=$(new_repo pre-push-nul) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pp_nul"
+write_nul_blob "$repo_pp_nul/00-nul.md" ""
+printf '/%s/%s\n' 'Users' 'alice' > "$repo_pp_nul/z-leak.md"
+run_in "$repo_pp_nul" git add 00-nul.md z-leak.md
+run_in "$repo_pp_nul" git commit -q --no-verify -m "test: nul diff bypass" -m "Refs #6"
+pp_nul_oid=$(run_in "$repo_pp_nul" git rev-parse HEAD)
+pp_zero_oid="0000000000000000000000000000000000000000"
+printf 'refs/heads/main %s refs/heads/main %s\n' "$pp_nul_oid" "$pp_zero_oid" > "$TMP_ROOT/pp-nul-refs.txt"
+expect_fail "pre-push refuses committed local home path alongside file with NUL after byte 8000" \
+  run_in "$repo_pp_nul" sh -c 'sh .githooks/pre-push < "$1"' _ "$TMP_ROOT/pp-nul-refs.txt"
+assert_err_contains "pre-push NUL bypass test reports local home path refusal" \
+  "pre-push: detected potential secret, private key, token, or private local home path"
+
+# Same-line post-NUL payload in a committed diff also fails pre-push.
+repo_pp_nul_inline=$(new_repo pre-push-nul-inline) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pp_nul_inline"
+write_nul_blob "$repo_pp_nul_inline/b.md" "$_nul_home"
+run_in "$repo_pp_nul_inline" git add b.md
+run_in "$repo_pp_nul_inline" git commit -q --no-verify -m "test: inline nul bypass" -m "Refs #6"
+pp_inline_oid=$(run_in "$repo_pp_nul_inline" git rev-parse HEAD)
+printf 'refs/heads/main %s refs/heads/main %s\n' "$pp_inline_oid" "$pp_zero_oid" > "$TMP_ROOT/pp-inline-refs.txt"
+expect_fail "pre-push refuses committed local home path after NUL byte on the same line" \
+  run_in "$repo_pp_nul_inline" sh -c 'sh .githooks/pre-push < "$1"' _ "$TMP_ROOT/pp-inline-refs.txt"
+assert_err_contains "pre-push inline post-NUL test reports local home path refusal" \
+  "pre-push: detected potential secret, private key, token, or private local home path"
+
+# Clean commit with 9000 x + NUL + clean text and synthetic email before NUL passes pre-push.
+repo_pp_nul_clean=$(new_repo pre-push-nul-clean) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pp_nul_clean"
+python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 9000 + b"\x00clean text\nuser@example.test\x00extra\n")' > "$repo_pp_nul_clean/b.md"
+run_in "$repo_pp_nul_clean" git add b.md
+run_in "$repo_pp_nul_clean" git commit -q --no-verify -m "test: clean nul blob" -m "Refs #6"
+pp_clean_oid=$(run_in "$repo_pp_nul_clean" git rev-parse HEAD)
+printf 'refs/heads/main %s refs/heads/main %s\n' "$pp_clean_oid" "$pp_zero_oid" > "$TMP_ROOT/pp-clean-refs.txt"
+expect_ok "pre-push accepts clean commit with NUL after byte 8000 and synthetic email before NUL" \
+  run_in "$repo_pp_nul_clean" sh -c 'sh .githooks/pre-push < "$1"' _ "$TMP_ROOT/pp-clean-refs.txt"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

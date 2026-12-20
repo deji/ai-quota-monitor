@@ -43,8 +43,9 @@ PLAN_SECTIONS: tuple[str, ...] = (
     "related issues",
     "prior art",
     "files",
-    "steps",
-    "verification",
+    "order",
+    "risks",
+    "proof",
     "shift-left guardrail",
 )
 
@@ -52,6 +53,7 @@ AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "default"})
 PLAN_HEADER_RE = re.compile(r"^## \[PLAN\][ \t]*$")
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 TRIAGE_HEADER_RE = re.compile(r"^## \[TRIAGE\][^\n]*\n?")
 AGENT_CONTRIBUTOR_RE = re.compile(r"^_Contributor:[ \t]+`", re.MULTILINE)
 HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$")
@@ -102,7 +104,6 @@ def conf_int(conf: dict[str, str], key: str, default: int, *, minimum: int) -> i
 def ui_evidence_enabled(conf: dict[str, str]) -> bool:
     raw = (
         os.environ.get("AWK_UI_EVIDENCE_ENABLED")
-        or os.environ.get("AQM_UI_EVIDENCE_ENABLED")
         or conf.get("UI_EVIDENCE_ENABLED", "false")
     )
     return raw.strip().lower() == "true"
@@ -146,11 +147,9 @@ def unpark_line(body: str) -> str | None:
 
 
 def unpark_condition(issue: dict) -> str | None:
-    """Return the condition from the newest comment that states one."""
+    """Return the condition from the newest trusted comment that states one."""
     candidates: list[dict] = []
-    for comment in issue.get("comments") or []:
-        if not isinstance(comment, dict):
-            continue
+    for comment in trusted_comments(issue):
         if unpark_line(str(comment.get("body") or "")) is not None:
             candidates.append(comment)
     if not candidates:
@@ -170,9 +169,7 @@ def normalise_text(text: str) -> str:
 
 
 def has_plan_comment(issue: dict) -> bool:
-    for comment in issue.get("comments") or []:
-        if not isinstance(comment, dict):
-            continue
+    for comment in trusted_comments(issue):
         body = normalise_text(str(comment.get("body") or "")).lstrip("\n")
         if not body:
             continue
@@ -183,7 +180,7 @@ def has_plan_comment(issue: dict) -> bool:
 
 
 def newest_comment(issue: dict) -> dict | None:
-    comments = [c for c in (issue.get("comments") or []) if isinstance(c, dict)]
+    comments = trusted_comments(issue)
     if not comments:
         return None
     best_idx = -1
@@ -206,7 +203,10 @@ def in_triage_queue(
     *,
     now_ts: float,
     min_age_minutes: int,
+    trusted_logins: frozenset[str],
 ) -> bool:
+    if not is_trusted_issue(issue, trusted_logins):
+        return False
     if str(issue.get("state") or "OPEN").upper() != "OPEN":
         return False
     created_ts = parse_time(issue.get("createdAt"))
@@ -235,11 +235,17 @@ def select_queue(
     limit: int,
     now_ts: float,
     min_age_minutes: int,
+    trusted_logins: frozenset[str],
 ) -> list[dict]:
     eligible = [
         issue
         for issue in issues
-        if in_triage_queue(issue, now_ts=now_ts, min_age_minutes=min_age_minutes)
+        if in_triage_queue(
+            issue,
+            now_ts=now_ts,
+            min_age_minutes=min_age_minutes,
+            trusted_logins=trusted_logins,
+        )
     ]
     eligible.sort(
         key=lambda issue: (
@@ -288,6 +294,87 @@ def _gh_json_result(args: list[str]) -> object:
         return json.loads(result.stdout)
     except ValueError as exc:
         raise GhError(f"invalid JSON from gh: {exc}") from exc
+
+
+class TrustError(Exception):
+    """The repository owner login could not be resolved; fail closed."""
+
+
+def resolve_owner_login(conf: dict[str, str]) -> str:
+    """Return OWNER_LOGIN, or the owner login from gh repo view; empty is an error."""
+    configured = str(conf.get("OWNER_LOGIN") or "").strip()
+    if configured:
+        return configured
+    try:
+        payload = _gh_json_result(["repo", "view", "--json", "owner"])
+    except GhError as exc:
+        raise TrustError(
+            "cannot resolve repository owner login: OWNER_LOGIN is empty and "
+            f"gh repo view failed: {exc}"
+        ) from exc
+    owner = payload.get("owner") if isinstance(payload, dict) else None
+    login = ""
+    if isinstance(owner, dict):
+        login = str(owner.get("login") or "").strip()
+    elif isinstance(owner, str):
+        login = owner.strip()
+    if not login:
+        raise TrustError(
+            "cannot resolve repository owner login: set OWNER_LOGIN in "
+            ".agent-workflow.conf or make gh repo view --json owner return owner.login"
+        )
+    return login
+
+
+def resolve_trusted_logins(conf: dict[str, str]) -> frozenset[str]:
+    logins = {resolve_owner_login(conf).lower()}
+    for login in str(conf.get("TRIAGE_TRUSTED_AUTHORS") or "").split():
+        if login.strip():
+            logins.add(login.strip().lower())
+    return frozenset(logins)
+
+
+def entry_author_login(entry: object) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    author = entry.get("author")
+    if isinstance(author, dict):
+        return str(author.get("login") or "").strip()
+    if isinstance(author, str):
+        return author.strip()
+    return ""
+
+
+def is_trusted_issue(issue: object, trusted_logins: frozenset[str]) -> bool:
+    login = entry_author_login(issue).lower()
+    return bool(login) and login in trusted_logins
+
+
+def is_trusted_comment(comment: object) -> bool:
+    if not isinstance(comment, dict):
+        return False
+    association = str(comment.get("authorAssociation") or "").strip().upper()
+    return association in TRUSTED_ASSOCIATIONS
+
+
+def trusted_comments(issue: dict) -> list[dict]:
+    return [
+        comment
+        for comment in (issue.get("comments") or [])
+        if isinstance(comment, dict) and is_trusted_comment(comment)
+    ]
+
+
+def label_list(issue: dict) -> list[str]:
+    names: list[str] = []
+    for label in issue.get("labels") or []:
+        if isinstance(label, dict):
+            name = str(label.get("name") or "").strip()
+        else:
+            name = str(label or "").strip()
+        if name:
+            names.append(name)
+    return names
 
 
 def _gh_json(args: list[str]) -> object:
@@ -347,7 +434,7 @@ def fetch_issue(number: int) -> dict:
             "view",
             str(number),
             "--json",
-            "number,title,state,labels,createdAt,url,comments",
+            "number,title,state,labels,createdAt,url,comments,author",
         ]
     )
     if not isinstance(payload, dict):
@@ -402,8 +489,6 @@ def check_hygiene_text(text: str) -> None:
     env = dict(os.environ)
     env["AWK_SKIP_ISSUE_REF"] = "1"
     env["AWK_SKIP_ATTRIBUTION"] = "1"
-    env["AQM_SKIP_ISSUE_REF"] = "1"
-    env["AQM_SKIP_ATTRIBUTION"] = "1"
     fd, tmp_path = tempfile.mkstemp(prefix="gh-triage-hygiene-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
@@ -461,9 +546,7 @@ def compose_triage_comment(
 
 def comment_already_exists(issue: dict, comment_text: str) -> bool:
     wanted = normalise_text(comment_text)
-    for item in issue.get("comments") or []:
-        if not isinstance(item, dict):
-            continue
+    for item in trusted_comments(issue):
         if normalise_text(str(item.get("body") or "")) == wanted:
             return True
     return False
@@ -480,7 +563,8 @@ def cmd_queue(limit_override: int | None) -> int:
         if limit <= 0:
             raise ValueError("--limit must be >= 1")
         min_age = conf_int(conf, "TRIAGE_MIN_AGE_MINUTES", DEFAULT_MIN_AGE_MINUTES, minimum=0)
-    except ValueError as exc:
+        trusted_logins = resolve_trusted_logins(conf)
+    except (ValueError, TrustError) as exc:
         sys.stderr.write(f"[FAIL] {exc}\n")
         return 1
 
@@ -494,7 +578,7 @@ def cmd_queue(limit_override: int | None) -> int:
             "--limit",
             "100",
             "--json",
-            "number,title,labels,createdAt,url,comments",
+            "number,title,labels,createdAt,url,comments,author",
         ]
     )
     if not isinstance(payload, list):
@@ -502,7 +586,13 @@ def cmd_queue(limit_override: int | None) -> int:
         return 1
 
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    selected = select_queue(payload, limit=limit, now_ts=now_ts, min_age_minutes=min_age)
+    selected = select_queue(
+        payload,
+        limit=limit,
+        now_ts=now_ts,
+        min_age_minutes=min_age,
+        trusted_logins=trusted_logins,
+    )
     rows = queue_rows(selected)
     json.dump(rows, sys.stdout, indent=2)
     sys.stdout.write("\n")
@@ -517,13 +607,19 @@ def cmd_claim(number: int) -> int:
     try:
         conf = parse_conf(CONF_FILE)
         min_age = conf_int(conf, "TRIAGE_MIN_AGE_MINUTES", DEFAULT_MIN_AGE_MINUTES, minimum=0)
-    except ValueError as exc:
+        trusted_logins = resolve_trusted_logins(conf)
+    except (ValueError, TrustError) as exc:
         sys.stderr.write(f"[FAIL] {exc}\n")
         return 1
 
     issue = fetch_issue(number)
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    if not in_triage_queue(issue, now_ts=now_ts, min_age_minutes=min_age):
+    if not in_triage_queue(
+        issue,
+        now_ts=now_ts,
+        min_age_minutes=min_age,
+        trusted_logins=trusted_logins,
+    ):
         sys.stderr.write(f"[SKIP] #{number} is not eligible for triage\n")
         return 2
 
@@ -539,11 +635,50 @@ def cmd_view(number: int) -> int:
     if number <= 0:
         sys.stderr.write("[FAIL] issue number must be positive\n")
         return 1
-    result = _run(["gh", "issue", "view", str(number), "--comments"])
-    sys.stdout.write(result.stdout)
-    if result.returncode != 0:
-        sys.stderr.write(result.stderr)
+    try:
+        conf = parse_conf(CONF_FILE)
+        trusted_logins = resolve_trusted_logins(conf)
+    except TrustError as exc:
+        sys.stderr.write(f"[FAIL] {exc}\n")
         return 1
+
+    payload = _gh_json(
+        [
+            "issue",
+            "view",
+            str(number),
+            "--json",
+            "number,title,body,author,labels,state,comments",
+        ]
+    )
+    if not isinstance(payload, dict):
+        sys.stderr.write("[FAIL] gh issue view did not return an object\n")
+        return 1
+    issue_number = payload.get("number") or number
+    labels = ", ".join(label_list(payload)) or "none"
+    login = entry_author_login(payload) or "unknown"
+    if not is_trusted_issue(payload, trusted_logins):
+        sys.stdout.write(f"[issue from untrusted author @{login} omitted]\n")
+        sys.stdout.write(f"#{issue_number} labels: {labels}\n")
+        return 2
+
+    title = " ".join(str(payload.get("title") or "").split())
+    state = str(payload.get("state") or "").strip()
+    lines = [f"#{issue_number} {title}"]
+    if state:
+        lines.append(f"state: {state}")
+    lines.append(f"labels: {labels}")
+    lines.extend(["", str(payload.get("body") or "")])
+    for idx, comment in enumerate(payload.get("comments") or [], 1):
+        if not isinstance(comment, dict):
+            continue
+        c_login = entry_author_login(comment) or "unknown"
+        if is_trusted_comment(comment):
+            c_body = str(comment.get("body") or "")
+        else:
+            c_body = f"[comment from untrusted author @{c_login} omitted]"
+        lines.extend(["", f"--- comment {idx} by @{c_login} ---", c_body])
+    sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
 
@@ -552,9 +687,14 @@ def cmd_search(words: list[str]) -> int:
     if not query:
         sys.stderr.write("[FAIL] search needs at least one word\n")
         return 1
-    result = _run(
+    try:
+        conf = parse_conf(CONF_FILE)
+        trusted_logins = resolve_trusted_logins(conf)
+    except TrustError as exc:
+        sys.stderr.write(f"[FAIL] {exc}\n")
+        return 1
+    payload = _gh_json(
         [
-            "gh",
             "issue",
             "list",
             "--state",
@@ -563,12 +703,23 @@ def cmd_search(words: list[str]) -> int:
             query,
             "--limit",
             "50",
+            "--json",
+            "number,title,state,url,author,labels",
         ]
     )
-    sys.stdout.write(result.stdout)
-    if result.returncode != 0:
-        sys.stderr.write(result.stderr)
+    if not isinstance(payload, list):
+        sys.stderr.write("[FAIL] gh issue list did not return a list\n")
         return 1
+    for issue in payload:
+        if not is_trusted_issue(issue, trusted_logins):
+            continue
+        number = issue.get("number")
+        state = str(issue.get("state") or "").strip().upper()
+        title = " ".join(str(issue.get("title") or "").split())
+        url = str(issue.get("url") or "").strip()
+        state_part = f"[{state}] " if state else ""
+        suffix = f" {url}" if url else ""
+        sys.stdout.write(f"#{number} {state_part}{title}{suffix}\n")
     return 0
 
 
@@ -609,6 +760,14 @@ def cmd_finish(number: int, kind: str, body_file: Path, ns: argparse.Namespace) 
     names = label_names(issue)
     if str(issue.get("state") or "").upper() != "OPEN" or "triaging" not in names:
         sys.stderr.write(f"[SKIP] #{number} is not claimed for triage\n")
+        return 2
+    try:
+        trusted_logins = resolve_trusted_logins(conf)
+    except TrustError as exc:
+        sys.stderr.write(f"[FAIL] {exc}\n")
+        return 1
+    if not is_trusted_issue(issue, trusted_logins):
+        sys.stderr.write(f"[SKIP] #{number} is from an untrusted author\n")
         return 2
 
     if kind == "ready":
@@ -752,10 +911,21 @@ def cmd_parked(repos_file: Path | None, as_json: bool) -> int:
         sys.stderr.write(f"[FAIL] {exc}\n")
         return 1
 
+    conf = parse_conf(CONF_FILE)
+    extra_logins = {
+        login.strip().lower()
+        for login in (
+            [str(conf.get("OWNER_LOGIN") or "")]
+            + str(conf.get("TRIAGE_TRUSTED_AUTHORS") or "").split()
+        )
+        if login.strip()
+    }
+
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
     rows: list[dict] = []
     failed = False
     for repo in repos:
+        trusted_logins = frozenset(extra_logins | {repo.split("/", 1)[0].lower()})
         try:
             payload = _gh_json_result(
                 [
@@ -770,7 +940,7 @@ def cmd_parked(repos_file: Path | None, as_json: bool) -> int:
                     "--limit",
                     "100",
                     "--json",
-                    "number,title,url,labels,comments",
+                    "number,title,url,labels,comments,author",
                 ]
             )
             if not isinstance(payload, list):
@@ -791,7 +961,11 @@ def cmd_parked(repos_file: Path | None, as_json: bool) -> int:
                     {
                         "repo": repo,
                         "number": number,
-                        "title": issue.get("title") or "",
+                        "title": (
+                            issue.get("title") or ""
+                            if is_trusted_issue(issue, trusted_logins)
+                            else f"[issue from untrusted author @{entry_author_login(issue) or 'unknown'} omitted]"
+                        ),
                         "url": issue.get("url") or "",
                         "days_parked": days,
                         "unpark_when": unpark_condition(issue),

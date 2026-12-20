@@ -16,13 +16,12 @@
 # Environment:
 #   GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL        bot identity (must be a pair)
 #   GIT_COMMITTER_NAME / GIT_COMMITTER_EMAIL  optional different committer (pair)
-#   AWK_CO_AUTHOR_NAME / AQM_CO_AUTHOR_NAME   owner display name
+#   AWK_CO_AUTHOR_NAME                        owner display name
 #                                             (default: OWNER_NAME from
 #                                             .agent-workflow.conf)
-#   AWK_CO_AUTHOR_EMAIL / AQM_CO_AUTHOR_EMAIL owner address; resolved through
+#   AWK_CO_AUTHOR_EMAIL                       owner address; resolved through
 #                                             `gh api user` when unset
-#   AWK_EXPECTED_OWNER_LOGIN / AQM_EXPECTED_OWNER_LOGIN
-#                                             expected GitHub login (default:
+#   AWK_EXPECTED_OWNER_LOGIN                  expected GitHub login (default:
 #                                             OWNER_LOGIN from
 #                                             .agent-workflow.conf)
 #
@@ -277,9 +276,9 @@ validate_bot_email "$committer_email" "committer"
 conf_owner_name=$(conf_get OWNER_NAME "Repository Owner")
 conf_owner_login=$(conf_get OWNER_LOGIN "")
 
-owner_name=${AWK_CO_AUTHOR_NAME:-${AQM_CO_AUTHOR_NAME:-$conf_owner_name}}
-owner_email=${AWK_CO_AUTHOR_EMAIL:-${AQM_CO_AUTHOR_EMAIL:-}}
-expected_login=${AWK_EXPECTED_OWNER_LOGIN:-${AQM_EXPECTED_OWNER_LOGIN:-$conf_owner_login}}
+owner_name=${AWK_CO_AUTHOR_NAME:-$conf_owner_name}
+owner_email=${AWK_CO_AUTHOR_EMAIL:-}
+expected_login=${AWK_EXPECTED_OWNER_LOGIN:-$conf_owner_login}
 
 if [ -z "$owner_email" ]; then
   gh_out=$(gh api user --jq '[.id, .login] | @tsv' 2>/dev/null) || die "cannot resolve the owner co-author: set AWK_CO_AUTHOR_EMAIL, or authenticate gh so 'gh api user' works"
@@ -312,8 +311,8 @@ fi
 
 # Never allow ambient skip flags or UI-evidence overrides to bypass the
 # commit-msg guard: the repository's own configured gates always apply.
-unset AWK_SKIP_ISSUE_REF AWK_SKIP_ATTRIBUTION AQM_SKIP_ISSUE_REF AQM_SKIP_ATTRIBUTION
-unset AWK_UI_EVIDENCE_ENABLED AWK_UI_PATH_REGEX AQM_UI_EVIDENCE_ENABLED AQM_UI_PATH_REGEX
+unset AWK_SKIP_ISSUE_REF AWK_SKIP_ATTRIBUTION
+unset AWK_UI_EVIDENCE_ENABLED AWK_UI_PATH_REGEX
 
 REPO_TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
 

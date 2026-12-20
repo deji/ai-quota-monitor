@@ -22,9 +22,9 @@ set -euo pipefail
 # 4. `comment` is idempotent: it never posts the same composed body twice, so a
 #    retry after a GitHub 5xx that did post cannot double-post a stage.
 #
-# Attribution defaults come from AWK_AGENT/AWK_MODEL/AWK_EFFORT (AQM_* is also
-# accepted); `--human` records a human contribution instead. Agent-opened issue
-# titles are checked by scripts/check-title.sh.
+# Attribution defaults come from AWK_AGENT/AWK_MODEL/AWK_EFFORT; `--human`
+# records a human contribution instead. Agent-opened issue titles are checked by
+# scripts/check-title.sh.
 #
 # UI evidence is opt-in. `.agent-workflow.conf` enables it with
 # UI_EVIDENCE_ENABLED="true" plus a UI_PATH_REGEX; while it is disabled the plan
@@ -78,11 +78,11 @@ conf_get() {
   printf '%s' "$conf_value"
 }
 
-UI_EVIDENCE_ENABLED="${AWK_UI_EVIDENCE_ENABLED:-${AQM_UI_EVIDENCE_ENABLED:-}}"
+UI_EVIDENCE_ENABLED="${AWK_UI_EVIDENCE_ENABLED:-}"
 if [[ -z "$UI_EVIDENCE_ENABLED" ]]; then
   UI_EVIDENCE_ENABLED="$(conf_get UI_EVIDENCE_ENABLED "false")"
 fi
-UI_PATH_REGEX="${AWK_UI_PATH_REGEX:-${AQM_UI_PATH_REGEX:-}}"
+UI_PATH_REGEX="${AWK_UI_PATH_REGEX:-}"
 if [[ -z "$UI_PATH_REGEX" ]]; then
   UI_PATH_REGEX="$(conf_get UI_PATH_REGEX "")"
 fi
@@ -90,7 +90,7 @@ fi
 # The [LESSONS] stage is required unless the repository opts out. Read as data:
 # the conf file is never sourced, and anything but an explicit "false" keeps the
 # gate on so a typo cannot silently disable it.
-LESSONS_REQUIRED="${AWK_LESSONS_REQUIRED:-${AQM_LESSONS_REQUIRED:-}}"
+LESSONS_REQUIRED="${AWK_LESSONS_REQUIRED:-}"
 if [[ -z "$LESSONS_REQUIRED" ]]; then
   LESSONS_REQUIRED="$(conf_get LESSONS_REQUIRED "true")"
 fi
@@ -101,7 +101,7 @@ fi
 # A repository whose history was rewritten may forbid citing commit hashes in
 # issue comments, where they would go stale. Read as data like the lessons gate:
 # only exactly "true" turns the check on, so a typo cannot enable it by accident.
-FORBID_COMMIT_HASHES="${AWK_FORBID_COMMIT_HASHES:-${AQM_FORBID_COMMIT_HASHES:-}}"
+FORBID_COMMIT_HASHES="${AWK_FORBID_COMMIT_HASHES:-}"
 if [[ -z "$FORBID_COMMIT_HASHES" ]]; then
   FORBID_COMMIT_HASHES="$(conf_get FORBID_COMMIT_HASHES "false")"
 fi
@@ -109,13 +109,23 @@ if [[ "$FORBID_COMMIT_HASHES" != "true" ]]; then
   FORBID_COMMIT_HASHES="false"
 fi
 
+# One canonical model identity for the verify non-author check and stats
+# grouping: lowercase, any provider prefix stripped, and a trailing effort
+# suffix stripped. Both python blocks exec this exact function.
+MODEL_NORMALISER_PY='
+def normalise_model(value):
+    if not value:
+        return None
+    name = str(value).strip().lower().rsplit("/", 1)[-1]
+    name = re.sub(r"-(?:low|medium|high|xhigh)$", "", name)
+    return name or None
+'
+
 # Models that coordinate and delegate instead of implementing. Space-separated
 # shell globs, read as data like the other settings.
 # A missing key keeps the kit default; an explicit empty value disables the tripwire.
 if [[ "${AWK_COORDINATOR_MODELS+set}" == "set" ]]; then
   COORDINATOR_MODELS="$AWK_COORDINATOR_MODELS"
-elif [[ "${AQM_COORDINATOR_MODELS+set}" == "set" ]]; then
-  COORDINATOR_MODELS="$AQM_COORDINATOR_MODELS"
 else
   COORDINATOR_MODELS="$(conf_get COORDINATOR_MODELS "claude-opus-* gemini-4-neon*")"
 fi
@@ -155,6 +165,85 @@ has_coordinator_implemented_line() {
   printf '%s\n' "$1" | grep -Eq '^Coordinator-implemented:[[:blank:]]+[^[:space:]]'
 }
 
+# Print the comma-separated plan headings missing from the body. A plan names
+# Files, Order, Risks and Proof in markdown headings (levels 2-4), and extra
+# words after the required word are fine ("### Files that change"). Exits
+# non-zero when the body cannot be parsed.
+plan_missing_headings() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+body = sys.argv[1]
+heading_re = re.compile(r"^[ \t]{0,3}#{2,4}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+headings = []
+for line in body.replace("\r\n", "\n").splitlines():
+    match = heading_re.match(line)
+    if match:
+        headings.append(match.group(1).lower())
+required = ("files", "order", "risks", "proof")
+missing = []
+for name in required:
+    pattern = re.compile(r"(?<![a-z0-9])" + name + r"(?![a-z0-9])")
+    if not any(pattern.search(heading) for heading in headings):
+        missing.append(name.capitalize())
+print(", ".join(missing))
+PY
+}
+
+# Refuse an unattributed [REVIEW] body without a verdict line and a tally line,
+# or one that approves while still reporting Important findings.
+check_review_body() {
+  python3 - "$1" <<'PY' >&2
+import re
+import sys
+
+body = sys.argv[1]
+markdown_re = re.compile(r"[*_`]+")
+plain_lines = [
+    markdown_re.sub("", line)
+    for line in body.replace("\r\n", "\n").splitlines()
+]
+verdict_re = re.compile(
+    r"^\s*Verdict\s*:\s*(APPROVED|CHANGES REQUESTED)\s*$", re.IGNORECASE
+)
+tally_re = re.compile(
+    r"^\s*Important\s*:\s*(\d+)\s*(?:\u00b7|\||,|;)\s*Nits\s*:\s*(\d+)\s*$",
+    re.IGNORECASE,
+)
+verdicts = []
+tally = None
+for line in plain_lines:
+    match = verdict_re.match(line)
+    if match:
+        verdicts.append(match.group(1).upper())
+    count = tally_re.match(line)
+    if count:
+        tally = (int(count.group(1)), int(count.group(2)))
+if not verdicts:
+    print(
+        "ERROR: A [REVIEW] comment must include a line 'Verdict: APPROVED' or "
+        "'Verdict: CHANGES REQUESTED' (see docs/review-rubric.md)."
+    )
+    sys.exit(1)
+if tally is None:
+    print(
+        "ERROR: A [REVIEW] comment must include a tally line "
+        "'Important: <n> \u00b7 Nits: <m>' (see docs/review-rubric.md)."
+    )
+    sys.exit(1)
+verdict = verdicts[-1]
+important, _nits = tally
+if verdict == "APPROVED" and important > 0:
+    print(
+        "ERROR: A [REVIEW] verdict of APPROVED cannot report Important: %d. "
+        "Resolve every Important finding and post a fresh review, or post "
+        "'Verdict: CHANGES REQUESTED'." % important
+    )
+    sys.exit(1)
+PY
+}
+
 # Fail closed on an invalid ERE: grep exits 2 for a broken pattern, and treating
 # that as "no match" would silently disable UI evidence.
 if [[ -n "$UI_PATH_REGEX" ]]; then
@@ -177,7 +266,7 @@ check_hygiene_text() {
   local status=0
   tmp_file="$(mktemp)"
   printf '%s\n' "$text" > "$tmp_file"
-  AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 AQM_SKIP_ISSUE_REF=1 AQM_SKIP_ATTRIBUTION=1 \
+  AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 \
     sh "$REPO_ROOT/.githooks/commit-msg" "$tmp_file" || status=$?
   rm -f "$tmp_file"
   return "$status"
@@ -219,9 +308,9 @@ PY
   fi
 }
 
-EVIDENCE_ROOT="${AWK_UI_EVIDENCE_ROOT:-${AQM_UI_EVIDENCE_ROOT:-$REPO_ROOT}}"
+EVIDENCE_ROOT="${AWK_UI_EVIDENCE_ROOT:-$REPO_ROOT}"
 EVIDENCE_ROOT="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$EVIDENCE_ROOT")"
-PLAN_OVERRIDE="${AWK_UI_EVIDENCE_PLAN:-${AQM_UI_EVIDENCE_PLAN:-}}"
+PLAN_OVERRIDE="${AWK_UI_EVIDENCE_PLAN:-}"
 
 # Visual UI paths. A commit that touches one of these is a UI change.
 is_ui_path() {
@@ -339,6 +428,26 @@ Usage:
   ./scripts/gh-issue-workflow.sh verify <issue-number>
   ./scripts/gh-issue-workflow.sh close <issue-number>
   ./scripts/gh-issue-workflow.sh overlaps [--exclude <issue-number>] <path>...
+  ./scripts/gh-issue-workflow.sh stats [--repo <owner/name>] [--limit <n>] [--json]
+
+A [PLAN] comment must name Files, Order, Risks and Proof in markdown headings
+(levels 2-4, case-insensitive, extra words allowed) and pass the cold-reader
+bar: a worker who never saw the conversation can implement from it alone.
+A [REVIEW] comment must end with a verdict line ('Verdict: APPROVED' or
+'Verdict: CHANGES REQUESTED') and a tally line ('Important: <n> · Nits: <m>');
+APPROVED cannot report Important > 0. `verify` (and so `close`) requires the
+latest review to be APPROVED with Important: 0 from a non-author model.
+See docs/review-rubric.md.
+
+`stats` is read-only: it summarises recently closed issues that have a [PLAN]
+(median lead time from the first plan to close, review rounds, first-pass
+approval rate overall and per implementer model, lesson kinds and the
+shift-left share, and the count of 'No new lessons'). --limit defaults to 50;
+--repo <owner/name> reads another repository (passed to gh as -R); --json prints
+machine-readable rows and summary. Each --json row also carries
+implementer_effort, reviewer_model, self_review, chore, rounds_from_text,
+round1_verdict and review_unclear; a field with no evidence is null (false for self_review,
+chore and review_unclear). A gh failure exits 1 and prints no partial table.
 
 `overlaps` lists the open pull requests and issues that touch any of the given
 paths (a file path or a directory prefix), so a change to a shared file is
@@ -781,9 +890,9 @@ PY
       fi
       CONTRIBUTOR='_Contributor: human_'
     else
-      if [[ -z "$AGENT" ]]; then AGENT="${AWK_AGENT:-${AQM_AGENT:-}}"; fi
-      if [[ -z "$MODEL" ]]; then MODEL="${AWK_MODEL:-${AQM_MODEL:-}}"; fi
-      if [[ -z "$EFFORT" ]]; then EFFORT="${AWK_EFFORT:-${AQM_EFFORT:-}}"; fi
+      if [[ -z "$AGENT" ]]; then AGENT="${AWK_AGENT:-}"; fi
+      if [[ -z "$MODEL" ]]; then MODEL="${AWK_MODEL:-}"; fi
+      if [[ -z "$EFFORT" ]]; then EFFORT="${AWK_EFFORT:-}"; fi
       if [[ -z "$AGENT" ]]; then
         echo "ERROR: Agent attribution required: pass --agent <slug> --model <model> (or --human for a human comment)." >&2
         exit 1
@@ -813,6 +922,17 @@ PY
       else
         CONTRIBUTOR="_Contributor: \`${AGENT}\` (\`${MODEL}\`)_"
       fi
+    fi
+    if [[ "$STAGE_UPPER" == "PLAN" && "$HUMAN" -eq 0 ]]; then
+      missing_headings="$(plan_missing_headings "$BODY")" || exit 1
+      if [[ -n "$missing_headings" ]]; then
+        echo "ERROR: Refusing the [PLAN] stage: missing required heading(s): ${missing_headings}. A plan names Files, Order, Risks and Proof in markdown headings (levels 2-4, case-insensitive, extra words allowed, e.g. '### Files that change')." >&2
+        echo "Cold-reader bar: a worker who never saw the conversation must be able to implement from the plan alone." >&2
+        exit 1
+      fi
+    fi
+    if [[ "$STAGE_UPPER" == "REVIEW" && "$HUMAN" -eq 0 ]]; then
+      check_review_body "$BODY" || exit 1
     fi
     # The coordinator plans, delegates and reviews; it does not implement its
     # own issue. Only an explicit, reasoned exception passes.
@@ -1064,13 +1184,14 @@ PY
       exit 1
     fi
     FIRST_REFS_COMMIT="$(printf '%s\n' "$refs_log" | sed '/^$/d' | sort -n | head -n 1)"
-    python3 - "$ISSUE_NUM" "$ISSUE_JSON_TMP" "$FIRST_REFS_COMMIT" "$LESSONS_REQUIRED" "$COORDINATOR_MODELS" <<'PY'
+    python3 - "$ISSUE_NUM" "$ISSUE_JSON_TMP" "$FIRST_REFS_COMMIT" "$LESSONS_REQUIRED" "$COORDINATOR_MODELS" "$MODEL_NORMALISER_PY" <<'PY'
 import datetime
 import fnmatch
 import json
 import re
 import sys
 
+exec(sys.argv[6])
 issue_num = sys.argv[1]
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     raw = fh.read()
@@ -1186,6 +1307,8 @@ comments = data.get("comments") or []
 found = set()
 unattributed = set()
 first_seen = {}
+latest_stage_body = {}
+latest_stage_time = {}
 for comment in comments:
     body = (comment.get("body") or "").lstrip("\r\n")
     if not body:
@@ -1200,6 +1323,15 @@ for comment in comments:
         when = parse_time(comment.get("createdAt"))
         if when is not None and (stage not in first_seen or when < first_seen[stage]):
             first_seen[stage] = when
+        if (
+            stage not in latest_stage_body
+            or when is None
+            or latest_stage_time.get(stage) is None
+            or when >= latest_stage_time[stage]
+        ):
+            latest_stage_body[stage] = body
+            if when is not None:
+                latest_stage_time[stage] = when
     else:
         unattributed.add(stage)
 
@@ -1301,6 +1433,108 @@ if COORDINATOR_MODELS:
             file=sys.stderr,
         )
         print(COORDINATOR_HELP, file=sys.stderr)
+        sys.exit(1)
+
+# A [REVIEW] gates closing: its latest comment must approve with zero Important
+# findings, from a model that did not implement the issue. Either side being
+# human exempts the non-author model check, but the verdict and tally stay
+# required.
+VERDICT_LINE_RE = re.compile(
+    r"^\s*Verdict\s*:\s*(APPROVED|CHANGES REQUESTED)\s*$", re.IGNORECASE
+)
+TALLY_LINE_RE = re.compile(
+    r"^\s*Important\s*:\s*(\d+)\s*(?:\u00b7|\||,|;)\s*Nits\s*:\s*(\d+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_review_body(body):
+    verdict = None
+    tally = None
+    for line in body.replace("\r\n", "\n").splitlines():
+        plain = MARKDOWN_RE.sub("", line)
+        match = VERDICT_LINE_RE.match(plain)
+        if match:
+            verdict = match.group(1).upper()
+        count = TALLY_LINE_RE.match(plain)
+        if count:
+            tally = (int(count.group(1)), int(count.group(2)))
+    return verdict, tally
+
+
+def contributor_human_and_model(body):
+    match = CONTRIBUTOR_RE.search(body)
+    if not match:
+        return False, None
+    line = match.group(0)
+    plain = MARKDOWN_RE.sub("", line)
+    if re.search(r"(?i)Contributor:\s*human\b", plain):
+        return True, None
+    model_match = CONTRIBUTOR_MODEL_RE.search(line)
+    return False, normalise_model(model_match.group(1) if model_match else None)
+
+
+REVIEW_HELP = (
+    "Post a fresh [REVIEW] comment from a non-author model with a line "
+    "'Verdict: APPROVED' or 'Verdict: CHANGES REQUESTED'\n"
+    "and a tally line 'Important: <n> \u00b7 Nits: <m>' (see "
+    "docs/review-rubric.md):\n"
+    "  ./scripts/gh-issue-workflow.sh comment <issue-number> review "
+    "\"<body>\" --agent <slug> --model <model>"
+)
+
+review_body = latest_stage_body.get("REVIEW")
+if review_body is not None:
+    verdict, tally = parse_review_body(review_body)
+    review_error = None
+    if verdict is None:
+        review_error = (
+            "its latest [REVIEW] has no line 'Verdict: APPROVED' or "
+            "'Verdict: CHANGES REQUESTED'"
+        )
+    elif tally is None:
+        review_error = (
+            "its latest [REVIEW] has no tally line 'Important: <n> \u00b7 "
+            "Nits: <m>'"
+        )
+    elif verdict != "APPROVED":
+        review_error = "its latest [REVIEW] is 'Verdict: CHANGES REQUESTED'"
+    elif tally[0] != 0:
+        review_error = (
+            "its latest [REVIEW] reports Important: %d; resolve every "
+            "Important finding and post a fresh [REVIEW] with Important: 0"
+            % tally[0]
+        )
+    if review_error is None:
+        impl_human, impl_model = contributor_human_and_model(
+            latest_stage_body.get("IMPLEMENTATION", "")
+        )
+        review_human, review_model = contributor_human_and_model(review_body)
+        if not impl_human and not review_human:
+            if impl_model is None:
+                review_error = (
+                    "the latest [IMPLEMENTATION] contributor line has no "
+                    "parseable model; expected '_Contributor: <agent> "
+                    "(<model>)_'"
+                )
+            elif review_model is None:
+                review_error = (
+                    "the latest [REVIEW] contributor line has no parseable "
+                    "model; expected '_Contributor: <agent> (<model>)_'"
+                )
+            elif impl_model == review_model:
+                review_error = (
+                    "its latest [REVIEW] comes from the same model as the latest "
+                    "[IMPLEMENTATION] (%s); a review must come from a non-author"
+                    % review_model
+                )
+    if review_error is not None:
+        print(
+            "ERROR: GitHub Issue #%s cannot close: %s."
+            % (data.get("number"), review_error),
+            file=sys.stderr,
+        )
+        print(REVIEW_HELP, file=sys.stderr)
         sys.exit(1)
 
 # Lessons must be encoded as guardrails before the issue can close.
@@ -1412,6 +1646,546 @@ print(
     % (data.get("number"), len(STAGES), ", ".join("[%s]" % stage for stage in STAGES))
 )
 PY
+    ;;
+
+  stats)
+    STATS_LIMIT=50
+    STATS_JSON=0
+    STATS_REPO=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --limit)
+          if [[ -z "${2:-}" ]]; then
+            echo "ERROR: --limit requires a positive integer." >&2
+            exit 1
+          fi
+          STATS_LIMIT="$2"
+          shift 2
+          ;;
+        --limit=*)
+          STATS_LIMIT="${1#*=}"
+          shift
+          ;;
+        --repo)
+          if [[ -z "${2:-}" ]]; then
+            echo "ERROR: --repo requires <owner/name>." >&2
+            exit 1
+          fi
+          STATS_REPO="$2"
+          shift 2
+          ;;
+        --repo=*)
+          STATS_REPO="${1#*=}"
+          if [[ -z "$STATS_REPO" ]]; then
+            echo "ERROR: --repo requires <owner/name>." >&2
+            exit 1
+          fi
+          shift
+          ;;
+        --json)
+          STATS_JSON=1
+          shift
+          ;;
+        *)
+          echo "ERROR: Unexpected argument '$1'. Use: stats [--repo <owner/name>] [--limit <n>] [--json]." >&2
+          exit 1
+          ;;
+      esac
+    done
+    if ! [[ "$STATS_LIMIT" =~ ^[0-9]+$ ]] || [[ "$STATS_LIMIT" -lt 1 ]]; then
+      echo "ERROR: --limit must be a positive integer (got: $STATS_LIMIT)." >&2
+      exit 1
+    fi
+    STATS_REPO_ARGS=()
+    if [[ -n "$STATS_REPO" ]]; then
+      if ! [[ "$STATS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo "ERROR: --repo must be <owner/name> (got: $STATS_REPO)." >&2
+        exit 1
+      fi
+      STATS_REPO_ARGS=(-R "$STATS_REPO")
+    fi
+    STATS_TMP="$(mktemp)"
+    # Bash 3.2 with `set -u` rejects an empty "${array[@]}".
+    if ! gh issue list ${STATS_REPO_ARGS[@]+"${STATS_REPO_ARGS[@]}"} --state closed --limit "$STATS_LIMIT" \
+      --json number,title,url,closedAt,comments > "$STATS_TMP"; then
+      rm -f "$STATS_TMP"
+      echo "ERROR: Cannot list closed issues from gh." >&2
+      exit 1
+    fi
+    stats_status=0
+    python3 - "$STATS_TMP" "$STATS_JSON" "$MODEL_NORMALISER_PY" <<'PY' || stats_status=$?
+import datetime
+import json
+import re
+import statistics
+import sys
+
+exec(sys.argv[3])
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    raw = handle.read()
+as_json = sys.argv[2] == "1"
+
+HEADER_RE = re.compile(
+    r"^## \[(PLAN|IMPLEMENTATION|TESTING|REVIEW|LESSONS)\][ \t]*$"
+)
+CONTRIBUTOR_RE = re.compile(r"(?m)^_Contributor:[ \t]+.+_[ \t]*$")
+CONTRIBUTOR_MODEL_RE = re.compile(r"\(`?([^`,)\s]+)`?")
+MARKDOWN_RE = re.compile(r"[*_`]+")
+ENCODED_RE = re.compile(r"\bEncoded:[ \t]*", re.IGNORECASE)
+KIND_RE = re.compile(
+    r"^[ \t]*(?:script|test|lint|hook|ci|skill|docs|memory)[ \t]*$",
+    re.IGNORECASE,
+)
+ISSUE_KIND_RE = re.compile(r"^[ \t]*issue[ \t]*#[0-9]+[ \t]*$", re.IGNORECASE)
+KIND_SEPARATOR_RE = re.compile(r"\s*,\s*|\s+and\s+", re.IGNORECASE)
+LOCATION_RE = re.compile(r"\s*(?:\u2014|\u2013|\s-\s|:)\s*")
+LIST_ITEM_RE = re.compile(r"^[ \t]*[-*][ \t]+")
+NO_NEW_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?No new lessons:", re.IGNORECASE
+)
+VERDICT_LINE_RE = re.compile(
+    r"^\s*Verdict\s*:\s*(APPROVED|CHANGES REQUESTED)\s*$", re.IGNORECASE
+)
+SHIFT_LEFT = frozenset({"script", "test", "lint", "hook", "ci"})
+EFFORT_RE = re.compile(r"(?i)\beffort:[ \t]*`?([A-Za-z]+)`?")
+EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$")
+CHORE_RE = re.compile(
+    r"(?i)(\b(upgrade|migrat\w*)\b.*\bagent-workflow-kit\b|\bkit (upgrade|rollout)\b)"
+)
+SELF_REVIEW_RE = re.compile(r"(?i)\bself[- ]review")
+# "Round N" in any case, or a capitalised "Pass N" (older reviews).
+ROUND_RE = re.compile(r"\b(?:(?i:round)|Pass)\s+(\d+)\b")
+ROUND_VERDICT_RE = re.compile(r"\b(APPROVED|CHANGES[ _]REQUESTED)\b")
+# A single [REVIEW] that summarises earlier rounds in prose, with no
+# "Round 1" marker, cannot say what the first review decided.
+LATER_ROUND_RE = re.compile(
+    r"(?i)\bre-?review|\b(?:first|earlier|previous) review\b|\bround[- ]1\b"
+    r"|\bafter (?:one|two|three|\d+) (?:rounds?|change requests?)\b"
+)
+
+
+def parse_time(value):
+    if not value:
+        return None
+    text = str(value).strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.timestamp()
+
+
+def classify_lesson(line):
+    if not LIST_ITEM_RE.match(line):
+        return None, [], []
+    plain = MARKDOWN_RE.sub("", LIST_ITEM_RE.sub("", line, count=1))
+    matches = list(ENCODED_RE.finditer(plain))
+    if not matches:
+        return None, [], []
+    rest = plain[matches[-1].end():].strip()
+    location = ""
+    separator = LOCATION_RE.search(rest)
+    if separator:
+        kinds_text = rest[:separator.start()].strip()
+        location = rest[separator.end():].strip()
+    else:
+        kinds_text = rest
+    kinds = [kind for kind in KIND_SEPARATOR_RE.split(kinds_text) if kind.strip()]
+    if kinds and not location and all(ISSUE_KIND_RE.match(kind) for kind in kinds):
+        location = ", ".join(kind.strip() for kind in kinds)
+    if not kinds or not location:
+        return "invalid", [], []
+    for kind in kinds:
+        if KIND_RE.match(kind) or ISSUE_KIND_RE.match(kind):
+            continue
+        return "invalid", [], []
+    return "lesson", [kind.strip().lower() for kind in kinds], location
+
+
+def contributor_model(body):
+    match = CONTRIBUTOR_RE.search(body)
+    if not match:
+        return None
+    line = match.group(0)
+    plain = MARKDOWN_RE.sub("", line)
+    if re.search(r"(?i)Contributor:\s*human\b", plain):
+        return None
+    model_match = CONTRIBUTOR_MODEL_RE.search(line)
+    return normalise_model(model_match.group(1) if model_match else None)
+
+
+def contributor_effort(body):
+    # Lowercased effort from the contributor line: "effort: `high`", else a
+    # trailing -low/-medium/-high/-xhigh on the raw model id. Human: None.
+    match = CONTRIBUTOR_RE.search(body)
+    if not match:
+        return None
+    line = match.group(0)
+    plain = MARKDOWN_RE.sub("", line)
+    if re.search(r"(?i)Contributor:\s*human\b", plain):
+        return None
+    effort_match = EFFORT_RE.search(line)
+    if effort_match:
+        return effort_match.group(1).lower()
+    model_match = CONTRIBUTOR_MODEL_RE.search(line)
+    if model_match:
+        suffix = EFFORT_SUFFIX_RE.search(model_match.group(1).lower())
+        if suffix:
+            return suffix.group(1)
+    return None
+
+
+def round_one_verdict(body):
+    # The verdict between a "Round 1" marker and the next "Round N" marker
+    # (or the end of the body). None when there is no marker or no verdict.
+    markers = list(ROUND_RE.finditer(body))
+    for position, marker in enumerate(markers):
+        if int(marker.group(1)) != 1:
+            continue
+        if position + 1 < len(markers):
+            end = markers[position + 1].start()
+        else:
+            end = len(body)
+        verdict = ROUND_VERDICT_RE.search(body, marker.end(), end)
+        return verdict.group(1).replace("_", " ") if verdict else None
+    return None
+
+
+def latest_entry(entries):
+    if not entries:
+        return None
+    timed = [entry for entry in entries if entry["ts"] is not None]
+    if timed:
+        return max(timed, key=lambda entry: (entry["ts"], entry["index"]))
+    return entries[-1]
+
+
+def earliest_entry(entries):
+    if not entries:
+        return None
+    timed = [entry for entry in entries if entry["ts"] is not None]
+    if timed:
+        return min(timed, key=lambda entry: (entry["ts"], entry["index"]))
+    return entries[0]
+
+
+def fmt_duration(seconds):
+    if seconds is None:
+        return "?"
+    hours = seconds / 3600.0
+    if hours >= 24:
+        return "%.1fd" % (hours / 24.0)
+    if hours >= 1:
+        return "%.1fh" % hours
+    return "%.1fm" % (seconds / 60.0)
+
+
+def fmt_rate(approved, reviewed):
+    if not reviewed:
+        return "n/a"
+    return "%d%% (%d/%d)" % (round(100.0 * approved / reviewed), approved, reviewed)
+
+
+def fmt_share(count, total):
+    if not total:
+        return "n/a"
+    return "%d%% (%d/%d lesson lines)" % (
+        round(100.0 * count / total),
+        count,
+        total,
+    )
+
+
+try:
+    data = json.loads(raw)
+except ValueError:
+    print("ERROR: gh issue list returned output that is not JSON.", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, list):
+    print(
+        "ERROR: gh issue list returned output that is not a JSON list.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+rows = []
+for issue in data:
+    if not isinstance(issue, dict):
+        print(
+            "ERROR: gh issue list returned an invalid issue entry.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    entries = []
+    comments = issue.get("comments")
+    if not isinstance(comments, list):
+        comments = []
+    for index, comment in enumerate(comments):
+        if not isinstance(comment, dict):
+            continue
+        body = (comment.get("body") or "").lstrip("\r\n")
+        if not body:
+            continue
+        match = HEADER_RE.match(body.splitlines()[0])
+        if not match:
+            continue
+        if not CONTRIBUTOR_RE.search(body):
+            continue
+        entries.append(
+            {
+                "stage": match.group(1),
+                "body": body,
+                "ts": parse_time(comment.get("createdAt")),
+                "index": index,
+            }
+        )
+    plan_entries = [entry for entry in entries if entry["stage"] == "PLAN"]
+    if not plan_entries:
+        continue
+    plan_times = [entry["ts"] for entry in plan_entries if entry["ts"] is not None]
+    first_plan = min(plan_times) if plan_times else None
+    closed_ts = parse_time(issue.get("closedAt"))
+    lead_seconds = None
+    if first_plan is not None and closed_ts is not None and closed_ts >= first_plan:
+        lead_seconds = int(round(closed_ts - first_plan))
+
+    review_entries = [entry for entry in entries if entry["stage"] == "REVIEW"]
+    review_rounds = len(review_entries)
+    first_pass = None
+    first_review = earliest_entry(review_entries)
+    if first_review is not None:
+        first_body = first_review["body"]
+        verdict = None
+        for line in first_body.replace("\r\n", "\n").splitlines():
+            match = VERDICT_LINE_RE.match(MARKDOWN_RE.sub("", line))
+            if match:
+                verdict = match.group(1).upper()
+        if verdict is not None:
+            first_pass = verdict == "APPROVED"
+        else:
+            upper = first_body.upper()
+            first_pass = "APPROVED" in upper and "CHANGES REQUESTED" not in upper
+
+    impl_entry = latest_entry(
+        [entry for entry in entries if entry["stage"] == "IMPLEMENTATION"]
+    )
+    implementer_model = contributor_model(impl_entry["body"]) if impl_entry else None
+    implementer_effort = contributor_effort(impl_entry["body"]) if impl_entry else None
+    reviewer_model = contributor_model(first_review["body"]) if first_review else None
+    self_review = (
+        implementer_model is not None and reviewer_model == implementer_model
+    ) or any(SELF_REVIEW_RE.search(entry["body"]) for entry in review_entries)
+    chore = bool(CHORE_RE.search(issue.get("title") or ""))
+    round_numbers = [
+        int(number)
+        for entry in review_entries
+        for number in ROUND_RE.findall(entry["body"])
+    ]
+    rounds_from_text = max(round_numbers) if round_numbers else None
+    round1_verdict = (
+        round_one_verdict(first_review["body"]) if first_review else None
+    )
+    # Unclear: no Round 1 verdict, and either no verdict at all or prose about
+    # later rounds. stats keeps first_pass_approved as before; consumers that
+    # must not guess skip these rows.
+    review_unclear = False
+    if first_review is not None and round1_verdict is None:
+        first_upper = first_review["body"].upper()
+        no_verdict = verdict is None and not ROUND_VERDICT_RE.search(first_upper)
+        review_unclear = bool(no_verdict or LATER_ROUND_RE.search(first_review["body"]))
+
+    lesson_entry = latest_entry(
+        [entry for entry in entries if entry["stage"] == "LESSONS"]
+    )
+    lesson_kinds = []
+    lesson_lines = []
+    no_new_lessons = False
+    if lesson_entry is not None:
+        for line in lesson_entry["body"].splitlines():
+            if NO_NEW_RE.match(line):
+                no_new_lessons = True
+            kind, kinds, _location = classify_lesson(line)
+            if kind == "lesson":
+                normalised = [
+                    "issue" if ISSUE_KIND_RE.match(value) else value
+                    for value in kinds
+                ]
+                lesson_lines.append(normalised)
+                for value in normalised:
+                    if value not in lesson_kinds:
+                        lesson_kinds.append(value)
+    lesson_kinds.sort()
+
+    rows.append(
+        {
+            "number": issue.get("number"),
+            "title": issue.get("title") or "",
+            "lead_time_seconds": lead_seconds,
+            "review_rounds": review_rounds,
+            "first_pass_approved": first_pass,
+            "implementer_model": implementer_model,
+            "implementer_effort": implementer_effort,
+            "reviewer_model": reviewer_model,
+            "self_review": self_review,
+            "chore": chore,
+            "rounds_from_text": rounds_from_text,
+            "round1_verdict": round1_verdict,
+            "review_unclear": review_unclear,
+            "lesson_kinds": lesson_kinds,
+            "no_new_lessons": no_new_lessons,
+            "_lesson_lines": lesson_lines,
+        }
+    )
+
+lead_values = [
+    row["lead_time_seconds"]
+    for row in rows
+    if row["lead_time_seconds"] is not None
+]
+median_lead = statistics.median(lead_values) if lead_values else None
+reviewed = [row for row in rows if row["first_pass_approved"] is not None]
+approved = [row for row in reviewed if row["first_pass_approved"]]
+by_model = {}
+for row in reviewed:
+    model = row["implementer_model"] or "unknown"
+    bucket = by_model.setdefault(model, {"approved": 0, "reviewed": 0})
+    bucket["reviewed"] += 1
+    if row["first_pass_approved"]:
+        bucket["approved"] += 1
+lesson_kind_tags = {}
+categories = {
+    "shift_left": 0,
+    "skill": 0,
+    "docs_memory": 0,
+    "issue": 0,
+    "other": 0,
+}
+total_lesson_lines = 0
+for row in rows:
+    for kinds in row["_lesson_lines"]:
+        total_lesson_lines += 1
+        kind_set = set(kinds)
+        for kind in kinds:
+            lesson_kind_tags[kind] = lesson_kind_tags.get(kind, 0) + 1
+        if kind_set & SHIFT_LEFT:
+            categories["shift_left"] += 1
+        elif "skill" in kind_set:
+            categories["skill"] += 1
+        elif kind_set & {"docs", "memory"}:
+            categories["docs_memory"] += 1
+        elif "issue" in kind_set:
+            categories["issue"] += 1
+        else:
+            categories["other"] += 1
+
+
+def share(count):
+    if not total_lesson_lines:
+        return None
+    return count / float(total_lesson_lines)
+
+
+summary = {
+    "issues": len(rows),
+    "median_lead_time_seconds": median_lead,
+    "median_lead_time": fmt_duration(median_lead),
+    "first_pass_approval": {
+        "approved": len(approved),
+        "reviewed": len(reviewed),
+        "rate": (len(approved) / float(len(reviewed))) if reviewed else None,
+    },
+    "first_pass_by_implementer": {
+        model: {
+            "approved": bucket["approved"],
+            "reviewed": bucket["reviewed"],
+            "rate": bucket["approved"] / float(bucket["reviewed"]),
+        }
+        for model, bucket in sorted(by_model.items())
+    },
+    "lesson_lines": total_lesson_lines,
+    "lesson_kind_tags": dict(sorted(lesson_kind_tags.items())),
+    "lesson_categories": categories,
+    "shift_left_share": share(categories["shift_left"]),
+    "skill_share": share(categories["skill"]),
+    "docs_memory_share": share(categories["docs_memory"]),
+    "issue_share": share(categories["issue"]),
+    "other_share": share(categories["other"]),
+    "no_new_lessons": sum(1 for row in rows if row["no_new_lessons"]),
+}
+
+for row in rows:
+    row["lead_time"] = fmt_duration(row["lead_time_seconds"])
+    del row["_lesson_lines"]
+
+if as_json:
+    json.dump({"issues": rows, "summary": summary}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    sys.exit(0)
+
+print(
+    "%-6s %-10s %-7s %-12s %-24s %s"
+    % ("Issue", "Lead time", "Rounds", "First pass", "Implementer", "Lessons")
+)
+for row in rows:
+    first_pass_text = (
+        "n/a"
+        if row["first_pass_approved"] is None
+        else ("yes" if row["first_pass_approved"] else "no")
+    )
+    print(
+        "%-6s %-10s %-7d %-12s %-24s %s"
+        % (
+            "#%s" % row["number"],
+            row["lead_time"],
+            row["review_rounds"],
+            first_pass_text,
+            row["implementer_model"] or "unknown",
+            ", ".join(row["lesson_kinds"]) or "-",
+        )
+    )
+print("")
+print("Issues: %d" % summary["issues"])
+print("Median lead time: %s" % summary["median_lead_time"])
+print(
+    "First-pass approval: %s"
+    % fmt_rate(
+        summary["first_pass_approval"]["approved"],
+        summary["first_pass_approval"]["reviewed"],
+    )
+)
+if summary["first_pass_by_implementer"]:
+    print("First-pass by implementer:")
+    for model, bucket in summary["first_pass_by_implementer"].items():
+        print(
+            "  %s: %s"
+            % (model, fmt_rate(bucket["approved"], bucket["reviewed"]))
+        )
+if summary["lesson_kind_tags"]:
+    print(
+        "Lesson kind tags: %s"
+        % ", ".join(
+            "%s=%d" % (kind, count)
+            for kind, count in summary["lesson_kind_tags"].items()
+        )
+    )
+else:
+    print("Lesson kind tags: -")
+print("Shift-left share: %s" % fmt_share(categories["shift_left"], total_lesson_lines))
+print("Skill share: %s" % fmt_share(categories["skill"], total_lesson_lines))
+print(
+    "Docs/memory share: %s"
+    % fmt_share(categories["docs_memory"], total_lesson_lines)
+)
+print("Issue share: %s" % fmt_share(categories["issue"], total_lesson_lines))
+print("Other share: %s" % fmt_share(categories["other"], total_lesson_lines))
+print("No new lessons: %d" % summary["no_new_lessons"])
+PY
+    rm -f "$STATS_TMP"
+    exit "$stats_status"
     ;;
 
   close)

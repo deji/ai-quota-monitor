@@ -82,6 +82,37 @@ ALLOWED_EMAIL_DOMAINS = (
 ALLOWED_EMAIL_EXACT = ("noreply@github.com", "noreply@anthropic.com")
 
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def kit_plan_headings():
+    """Return the [PLAN] headings the installed kit requires.
+
+    They are read from the kit-managed scripts/gh-issue-workflow.sh, so a kit
+    upgrade that changes the list updates this fixture as well, and nobody has
+    to maintain a second copy of it.
+    """
+    path = os.path.join(_REPO_ROOT, "scripts", "gh-issue-workflow.sh")
+    with open(path, encoding="utf-8") as fh:
+        source = fh.read()
+    match = re.search(r"^required = \(([^)]*)\)", source, re.MULTILINE)
+    if not match:
+        raise AssertionError(
+            "kit plan-heading tuple not found in scripts/gh-issue-workflow.sh; "
+            "update kit_plan_headings() for the new kit"
+        )
+    names = re.findall(r"[\"']([a-z]+)[\"']", match.group(1))
+    if not names:
+        raise AssertionError("kit plan-heading tuple is empty")
+    return [name.capitalize() for name in names]
+
+
+def kit_plan_body(text):
+    """Wrap text in a [PLAN] body that carries every kit-required heading."""
+    sections = "\n\n".join(f"### {name}\n- Synthetic fixture." for name in kit_plan_headings())
+    return f"{text}\n\n{sections}"
+
+
 class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
     """Verify repository is completely free of secrets, tokens, and personal identifiers."""
 
@@ -459,11 +490,11 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             self.assertIn("nested/config.yml", res.stderr, res.stderr)
             subprocess.run(["git", "reset", "--hard", clean_oid], cwd=tmpdir, check=True)
 
-            # 6. When AQM_REQUIRE_ISSUE_REF=1 (or origin is set), commit-msg blocks messages without #<issue-number>
+            # 6. When AWK_REQUIRE_ISSUE_REF=1 (or origin is set), commit-msg blocks messages without #<issue-number>
             with open(msg_file, "w", encoding="utf-8") as fh:
                 fh.write("Add foreground polling without issue reference\n")
             env_with_req = os.environ.copy()
-            env_with_req["AQM_REQUIRE_ISSUE_REF"] = "1"
+            env_with_req["AWK_REQUIRE_ISSUE_REF"] = "1"
             res = subprocess.run(
                 ["sh", ".githooks/commit-msg", msg_file],
                 cwd=tmpdir,
@@ -474,7 +505,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             self.assertNotEqual(
                 res.returncode,
                 0,
-                "Commit message without #<issue> should be blocked when AQM_REQUIRE_ISSUE_REF=1",
+                "Commit message without #<issue> should be blocked when AWK_REQUIRE_ISSUE_REF=1",
             )
 
             with open(msg_file, "w", encoding="utf-8") as fh:
@@ -489,7 +520,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             self.assertEqual(
                 res.returncode,
                 0,
-                f"Commit message with #1 should pass when AQM_REQUIRE_ISSUE_REF=1: {res.stderr}",
+                f"Commit message with #1 should pass when AWK_REQUIRE_ISSUE_REF=1: {res.stderr}",
             )
 
             # A message that only starts with "Merge " is not a real Git merge.
@@ -875,7 +906,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
             env["GH_LOG"] = log
-            env["AQM_UI_EVIDENCE_ROOT"] = evidence_root
+            env["AWK_UI_EVIDENCE_ROOT"] = evidence_root
 
             def run(args):
                 return subprocess.run(
@@ -899,7 +930,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
 
             planned = run([
                 "comment", "7", "plan",
-                "Verify later on the emulator.\n\nUI evidence: none",
+                kit_plan_body("Verify later on the emulator.\n\nUI evidence: none"),
                 "--agent", "t3-code", "--model", "gemini-4-neon", "--effort", "high",
             ])
             self.assertEqual(planned.returncode, 0, planned.stderr)
@@ -907,7 +938,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
 
             # The stub gh does not serve issue comments, so hand the plan text to
             # the script the way a readable plan comment would.
-            env["AQM_UI_EVIDENCE_PLAN"] = "UI evidence: none\n"
+            env["AWK_UI_EVIDENCE_PLAN"] = "UI evidence: none\n"
             opted_out = run(["comment", "7", "testing", "No emulator UI was exercised.",
                              "--agent", "t3-code", "--model", "gemini-4-neon", "--effort", "high"])
             self.assertEqual(opted_out.returncode, 0, opted_out.stderr)
@@ -923,7 +954,7 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             subprocess.run(["git", "add", "README"], cwd=evidence_root, check=True)
             subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "base"], cwd=evidence_root, check=True)
             subprocess.run(["git", "branch", "-M", "main"], cwd=evidence_root, check=True)
-            env["AQM_UI_EVIDENCE_PLAN"] = "UI evidence: before-and-after\n"
+            env["AWK_UI_EVIDENCE_PLAN"] = "UI evidence: before-and-after\n"
             registered = run(["before-shot", "7", "--attach", shot + "#Before: inner disc"])
             self.assertEqual(registered.returncode, 0, registered.stdout + registered.stderr)
 

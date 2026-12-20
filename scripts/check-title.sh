@@ -19,7 +19,6 @@
 #
 # Environment:
 #   AWK_BASE_SHA / AWK_HEAD_SHA   commit range inspected on a pull request
-#                                 (AQM_BASE_SHA / AQM_HEAD_SHA also accepted)
 #   AWK_OWNER_DISPLAY             overrides OWNER_DISPLAY from
 #                                 .agent-workflow.conf in the body footer
 #   AWK_CT_*                      set by this script for the embedded checker
@@ -61,11 +60,11 @@ title=""
 body=""
 bot_commit=0
 force_agent=0
-base_sha="${AWK_BASE_SHA:-${AQM_BASE_SHA:-}}"
-head_sha="${AWK_HEAD_SHA:-${AQM_HEAD_SHA:-}}"
+base_sha="${AWK_BASE_SHA:-}"
+head_sha="${AWK_HEAD_SHA:-}"
 event_name="${GITHUB_EVENT_NAME:-}"
 event_path="${GITHUB_EVENT_PATH:-}"
-owner_display="${AWK_OWNER_DISPLAY:-${AQM_OWNER_DISPLAY:-}}"
+owner_display="${AWK_OWNER_DISPLAY:-}"
 
 if [ -z "$owner_display" ]; then
   owner_display=$(conf_get OWNER_DISPLAY "Deji")
@@ -200,19 +199,19 @@ if [ -z "$mode" ]; then
   exit 0
 fi
 
-AQM_CT_MODE="$mode"
-AQM_CT_TITLE="$title"
-AQM_CT_BODY="$body"
-AQM_CT_FORCE="$force_agent"
-AQM_CT_BOT_COMMIT="$bot_commit"
-AQM_CT_BASE="$base_sha"
-AQM_CT_HEAD="$head_sha"
-AQM_CT_EVENT_NAME="$event_name"
-AQM_CT_EVENT_PATH="$event_path"
-AQM_CT_OWNER_DISPLAY="$owner_display"
-export AQM_CT_MODE AQM_CT_TITLE AQM_CT_BODY AQM_CT_FORCE AQM_CT_BOT_COMMIT
-export AQM_CT_BASE AQM_CT_HEAD AQM_CT_EVENT_NAME AQM_CT_EVENT_PATH
-export AQM_CT_OWNER_DISPLAY
+AWK_CT_MODE="$mode"
+AWK_CT_TITLE="$title"
+AWK_CT_BODY="$body"
+AWK_CT_FORCE="$force_agent"
+AWK_CT_BOT_COMMIT="$bot_commit"
+AWK_CT_BASE="$base_sha"
+AWK_CT_HEAD="$head_sha"
+AWK_CT_EVENT_NAME="$event_name"
+AWK_CT_EVENT_PATH="$event_path"
+AWK_CT_OWNER_DISPLAY="$owner_display"
+export AWK_CT_MODE AWK_CT_TITLE AWK_CT_BODY AWK_CT_FORCE AWK_CT_BOT_COMMIT
+export AWK_CT_BASE AWK_CT_HEAD AWK_CT_EVENT_NAME AWK_CT_EVENT_PATH
+export AWK_CT_OWNER_DISPLAY
 
 python3 - <<'PY'
 import json
@@ -244,7 +243,7 @@ ISSUE_TITLE = re.compile(
 )
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 AUTOCLOSE_RE = re.compile(
-    r"(?i)(?:^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?[ \t]+(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+"
+    r"(?i)(?:^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)(?:[ \t]*:[ \t]*|[ \t]+)(?:(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+|GH-[0-9]+|https?://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues/[0-9]+)(?:[^A-Za-z0-9_]|$)"
 )
 
 
@@ -253,7 +252,7 @@ def env(name, default=""):
     return default if value is None else value
 
 
-owner_display = env("AQM_CT_OWNER_DISPLAY") or "Deji"
+owner_display = env("AWK_CT_OWNER_DISPLAY") or "Deji"
 FOOTER = re.compile(
     # An untouched template placeholder ("Opened by <Agent>, ...") is not an
     # agent marker: a human may leave it in place by accident. A literal
@@ -311,15 +310,15 @@ def load_event(path, name):
     return None
 
 
-mode = env("AQM_CT_MODE")
-title = env("AQM_CT_TITLE")
-body = env("AQM_CT_BODY")
-force_agent = env("AQM_CT_FORCE") == "1"
-bot_commit = env("AQM_CT_BOT_COMMIT") == "1"
-base = env("AQM_CT_BASE")
-head = env("AQM_CT_HEAD")
-event_name = env("AQM_CT_EVENT_NAME")
-event_path = env("AQM_CT_EVENT_PATH")
+mode = env("AWK_CT_MODE")
+title = env("AWK_CT_TITLE")
+body = env("AWK_CT_BODY")
+force_agent = env("AWK_CT_FORCE") == "1"
+bot_commit = env("AWK_CT_BOT_COMMIT") == "1"
+base = env("AWK_CT_BASE")
+head = env("AWK_CT_HEAD")
+event_name = env("AWK_CT_EVENT_NAME")
+event_path = env("AWK_CT_EVENT_PATH")
 
 event = None
 if not title:
