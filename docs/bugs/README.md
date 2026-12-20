@@ -15,7 +15,7 @@ Every bug or feature in `ai-quota-monitor` **must** be filed as a GitHub Issue f
    - **Implementation (`## [IMPLEMENTATION]`)**: `./scripts/gh-issue-workflow.sh comment <issue-number> implementation "<diff-summary-and-commits>" --agent <slug> --model <model> [--effort <level>]`
    - **Testing (`## [TESTING]`)**: `./scripts/gh-issue-workflow.sh comment <issue-number> testing "<verify-all-and-device-test-results>" --agent <slug> --model <model> [--effort <level>] --attach "$TMPDIR/before.png#Before: previous screen" --attach "$TMPDIR/after.png#After: screen after the change"`. The Before file must be the one registered before the edit. Collector-only work includes `No emulator UI was exercised.`
    - **Review (`## [REVIEW]`)**: `./scripts/review-plan-and-code.sh worktree "<worktree-path>" --issue <issue-number>` (posts with `--agent grok --model grok-4.7 --effort medium`), or `--human` for the owner's own note.
-   - Attribution falls back to `AQM_AGENT` / `AQM_MODEL` / `AQM_EFFORT`, so a dispatched worker can carry its identity in the environment. `--agent` must match `^[a-z0-9][a-z0-9-]*$` and `--model` `^[a-z0-9][a-z0-9._/-]*$`; `--human` cannot be mixed with them.
+   - Attribution falls back to `AWK_AGENT` / `AWK_MODEL` / `AWK_EFFORT`, so a dispatched worker can carry its identity in the environment. `--agent` must match `^[a-z0-9][a-z0-9-]*$` and `--model` `^[a-z0-9][a-z0-9._/-]*$`; `--human` cannot be mixed with them.
 3. **Verify & Close**:
    ```bash
    ./scripts/gh-issue-workflow.sh close <issue-number>

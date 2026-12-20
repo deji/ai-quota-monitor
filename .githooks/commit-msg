@@ -193,15 +193,15 @@ fi
 # "Fixes #12" would close an issue nobody validated.
 # --------------------------------------------------------------------------
 
-if grep -Eqi '(^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?[[:space:]]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' "$message_file"; then
+if grep -Eqi '(^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)([[:space:]]*:[[:space:]]*|[[:space:]]+)(([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+|GH-[0-9]+|https?://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues/[0-9]+)([^A-Za-z0-9_]|$)' "$message_file"; then
   fail "GitHub auto-closing keyword on an issue number: use 'Refs #<number>' instead, so the issue is closed with ./scripts/gh-issue-workflow.sh close <number> after verification"
 fi
 
 stripped=$(git stripspace --strip-comments < "$message_file" 2>/dev/null || cat "$message_file")
 
-skip_issue_ref=${AWK_SKIP_ISSUE_REF:-${AQM_SKIP_ISSUE_REF:-0}}
-skip_attribution=${AWK_SKIP_ATTRIBUTION:-${AQM_SKIP_ATTRIBUTION:-0}}
-require_issue_ref=${AWK_REQUIRE_ISSUE_REF:-${AQM_REQUIRE_ISSUE_REF:-0}}
+skip_issue_ref=${AWK_SKIP_ISSUE_REF:-0}
+skip_attribution=${AWK_SKIP_ATTRIBUTION:-0}
+require_issue_ref=${AWK_REQUIRE_ISSUE_REF:-0}
 
 # Only a real in-progress Git merge (MERGE_HEAD present) is a merge commit.
 # A message that merely starts with "Merge " is not: it must still carry an
@@ -320,11 +320,11 @@ fi
 # a new UI edit; the branch commits were checked when they were made.
 # --------------------------------------------------------------------------
 
-ui_enabled=${AWK_UI_EVIDENCE_ENABLED:-${AQM_UI_EVIDENCE_ENABLED:-}}
+ui_enabled=${AWK_UI_EVIDENCE_ENABLED:-}
 if [ -z "$ui_enabled" ]; then
   ui_enabled=$(conf_get UI_EVIDENCE_ENABLED "false")
 fi
-ui_path_regex=${AWK_UI_PATH_REGEX:-${AQM_UI_PATH_REGEX:-}}
+ui_path_regex=${AWK_UI_PATH_REGEX:-}
 if [ -z "$ui_path_regex" ]; then
   ui_path_regex=$(conf_get UI_PATH_REGEX "")
 fi
