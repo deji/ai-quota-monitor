@@ -153,9 +153,14 @@ Agents commit through `scripts/agent-commit.sh`:
 
 It requires a `.invalid` bot identity (never a GitHub noreply address), appends
 `Co-authored-by: <owner> <id+login@users.noreply.github.com>` (resolved through
-`gh api user`, or `AWK_CO_AUTHOR_EMAIL`), unsets the skip variables, and
-validates the composed message with `.githooks/commit-msg` before committing
-through `git -c core.hooksPath=<repo>/.githooks commit`.
+`gh api users/<login>` when `OWNER_LOGIN` is set, `gh api user` otherwise, or
+`AWK_CO_AUTHOR_EMAIL`), unsets the skip variables, and validates the composed
+message with `.githooks/commit-msg` before committing through
+`git -c core.hooksPath=<repo>/.githooks commit`. Logins listed in
+`AGENT_LOGINS` are treated as machine bot identities: they are refused as owner
+co-authors, refused on direct non-merge commits, make PRs/issues
+agent-authored in `scripts/check-title.sh`, and are trusted as issue authors
+in `scripts/gh-triage.py` (sorting as agent-filed rather than owner-filed).
 
 `.githooks/commit-msg` enforces no secrets, PII, or local home paths; a
 `Refs #<n>` line once `origin` exists (or with `AWK_REQUIRE_ISSUE_REF=1`); no
