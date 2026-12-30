@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.sp
 import com.aiquotamonitor.domain.model.HistoryPoint
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.ui.theme.GlowOrange
+import com.aiquotamonitor.ui.theme.ProviderClaude
+import com.aiquotamonitor.ui.theme.ProviderGrok
 import com.aiquotamonitor.ui.theme.QuotaAmber
 import com.aiquotamonitor.ui.theme.QuotaCyan
 import com.aiquotamonitor.ui.theme.QuotaEmerald
@@ -57,8 +59,8 @@ val ALL_STREAM_SERIES: List<StreamSeries> = listOf(
     StreamSeries("OpenCode Mo", "opencode-monthly", Color(0xFFFF8A65)),
     StreamSeries("3P 5h", "3p-5h", Color(0xFFCE93D8)),
     StreamSeries("3P Weekly", "3p-weekly", Color(0xFFBA68C8)),
-    StreamSeries("Claude 5h", "claude-5h", ChronoClaude),
-    StreamSeries("Claude 7d", "claude-weekly", Color(0xFFF3A683))
+    StreamSeries("Claude 5h", "claude-5h", ProviderClaude),
+    StreamSeries("Claude 7d", "claude-weekly", ProviderClaude.copy(alpha = 0.6f))
 )
 
 @OptIn(ExperimentalLayoutApi::class)

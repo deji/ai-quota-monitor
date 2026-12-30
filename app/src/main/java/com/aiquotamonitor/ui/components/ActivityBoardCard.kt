@@ -8,14 +8,17 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GridOn
@@ -27,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,34 +40,48 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aiquotamonitor.domain.calculator.ActivityAggregator
 import com.aiquotamonitor.domain.calculator.ActivityBoardModel
 import com.aiquotamonitor.domain.calculator.ActivityCell
+import com.aiquotamonitor.domain.calculator.formatActivityCallout
+import com.aiquotamonitor.domain.calculator.formatPointValue
 import com.aiquotamonitor.domain.model.ActivityRange
 import com.aiquotamonitor.domain.model.ActivityViewMode
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
 import com.aiquotamonitor.domain.model.defaultViewMode
+import com.aiquotamonitor.ui.theme.ProviderAgy
+import com.aiquotamonitor.ui.theme.ProviderClaude
+import com.aiquotamonitor.ui.theme.ProviderGrok
+import com.aiquotamonitor.ui.theme.ProviderOpenCode
 import com.aiquotamonitor.ui.theme.QuotaAmber
 import com.aiquotamonitor.ui.theme.QuotaCoral
-import com.aiquotamonitor.ui.theme.QuotaEmerald
+import com.aiquotamonitor.ui.theme.providerHue
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * Wildcard Hybrid historical display: a 10-dot LED Burst Spectrum for short
- * horizons and an Adaptive GitHub Quilt for multi-day horizons. Range changes
- * follow [ActivityRange.defaultViewMode]; the LED/Quilt toggle overrides freely.
+ * Activity Board: an LED column view for short horizons and a calendar Quilt
+ * for multi-day horizons. Range changes follow [ActivityRange.defaultViewMode];
+ * the LED/Quilt toggle overrides freely. Both views share the same callout,
+ * markers and legend.
  */
 @Composable
 fun ActivityBoardCard(
@@ -93,14 +111,31 @@ fun ActivityBoardCard(
         )
     }
 
-    val activeIndex = selectedIndex?.takeIf { it in board.cells.indices }
-        ?: board.defaultSelectedIndex.takeIf { it in board.cells.indices }
+    val activeIndex = selectedIndex
+        ?.takeIf { it in board.cells.indices && !board.cells[it].isFuture }
+        ?: board.defaultSelectedIndex
+            .takeIf { it in board.cells.indices && !board.cells[it].isFuture }
     val selectedCell = activeIndex?.let { board.cells.getOrNull(it) }
+    val scopedProviderId = normalizeProviderId(
+        selectedProviderId ?: providerForBucket(snapshot, effectiveBucketId)
+    )
     val scopeLabel = when {
         effectiveBucketId != null && selectedProviderId == null ->
             snapshot.findBucket(effectiveBucketId)?.shortHeaderLabel() ?: "Selected"
         selectedProviderId != null -> providerShortLabel(selectedProviderId)
         else -> "All Providers"
+    }
+    val visibleProviderIds = remember(snapshot, hiddenBucketIds) {
+        snapshot.providers
+            .filter { provider -> provider.buckets.any { it.id !in hiddenBucketIds } }
+            .mapNotNull { normalizeProviderId(it.id) }
+            .distinct()
+    }
+    val busiestUnit = when (range) {
+        ActivityRange.H5 -> "15 minutes"
+        ActivityRange.H24 -> "hour"
+        ActivityRange.D7 -> "6 hours"
+        ActivityRange.D30 -> "day"
     }
 
     Column(
@@ -123,11 +158,7 @@ fun ActivityBoardCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (viewMode == ActivityViewMode.LED_SPECTRUM) {
-                        "Burst Spectrum"
-                    } else {
-                        "$scopeLabel Activity Quilt"
-                    },
+                    text = "Activity · $scopeLabel",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.Bold,
@@ -136,13 +167,15 @@ fun ActivityBoardCard(
                 )
                 Text(
                     text = when (viewMode) {
-                        ActivityViewMode.LED_SPECTRUM -> "10-dot usage LED columns"
-                        ActivityViewMode.GITHUB_QUILT -> "5-level provider intensity matrix"
+                        ActivityViewMode.LED_SPECTRUM ->
+                            "Taller = more used. Tallest = busiest $busiestUnit."
+                        ActivityViewMode.GITHUB_QUILT ->
+                            "Brighter = more used. Brightest = busiest $busiestUnit."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 9.sp,
-                    maxLines = 1
+                    maxLines = 2
                 )
             }
 
@@ -204,7 +237,7 @@ fun ActivityBoardCard(
 
         CalloutBar(
             cell = selectedCell,
-            viewMode = viewMode,
+            range = range,
             hasData = board.hasData
         )
 
@@ -224,48 +257,31 @@ fun ActivityBoardCard(
                     textAlign = TextAlign.Center
                 )
             }
-        } else if (viewMode == ActivityViewMode.LED_SPECTRUM) {
-            LedSpectrum(
-                board = board,
-                selectedProviderId = selectedProviderId
-                    ?: providerForBucket(snapshot, effectiveBucketId),
-                selectedIndex = activeIndex,
-                onSelectIndex = { selectedIndex = it }
-            )
         } else {
-            ActivityQuilt(
-                board = board,
-                range = range,
-                selectedProviderId = selectedProviderId
-                    ?: providerForBucket(snapshot, effectiveBucketId),
-                selectedIndex = activeIndex,
-                onSelectIndex = { selectedIndex = it }
-            )
-        }
+            if (viewMode == ActivityViewMode.LED_SPECTRUM) {
+                LedSpectrum(
+                    board = board,
+                    selectedProviderId = scopedProviderId,
+                    selectedIndex = activeIndex,
+                    onSelectIndex = { selectedIndex = it }
+                )
+            } else {
+                ActivityQuilt(
+                    board = board,
+                    range = range,
+                    selectedProviderId = scopedProviderId,
+                    selectedIndex = activeIndex,
+                    onSelectIndex = { selectedIndex = it }
+                )
+            }
 
-        if (viewMode == ActivityViewMode.GITHUB_QUILT) {
-            QuiltLegend(
-                providerId = selectedProviderId ?: providerForBucket(snapshot, effectiveBucketId)
+            ActivityLegend(
+                viewMode = viewMode,
+                providerIds = if (scopedProviderId != null) listOf(scopedProviderId) else visibleProviderIds,
+                selectedProviderId = scopedProviderId
             )
-        }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "${board.activeCount} active · ${board.resetCount} resets · ${board.wallHitCount} wall hits",
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 8.sp,
-                maxLines = 1
-            )
-            Text(
-                text = "peak ${board.peakDelta.roundToInt()}%",
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 8.sp
-            )
+            ActivityFooter(board = board)
         }
     }
 }
@@ -311,14 +327,13 @@ private fun ViewModeToggle(
 @Composable
 private fun CalloutBar(
     cell: ActivityCell?,
-    viewMode: ActivityViewMode,
+    range: ActivityRange,
     hasData: Boolean
 ) {
     val text = when {
         !hasData -> "No history yet — activity appears after the first recorded readings."
         cell == null -> "Tap a column or quilt cell to inspect that interval."
-        viewMode == ActivityViewMode.LED_SPECTRUM -> ledCallout(cell)
-        else -> quiltCallout(cell)
+        else -> formatActivityCallout(cell, range)
     }
     Box(
         modifier = Modifier
@@ -332,45 +347,10 @@ private fun CalloutBar(
             style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurface,
             fontSize = 10.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            maxLines = 2,
+            softWrap = true
         )
     }
-}
-
-private fun ledCallout(cell: ActivityCell): String {
-    val parts = buildList {
-        if (cell.agyDelta > 0.0) add("AGY -${cell.agyDelta.roundToInt()}%")
-        if (cell.openCodeDelta > 0.0) add("OC -${cell.openCodeDelta.roundToInt()}%")
-        if (cell.grokDelta > 0.0) add("GRK -${cell.grokDelta.roundToInt()}%")
-        if (cell.claudeDelta > 0.0) add("CLD -${cell.claudeDelta.roundToInt()}%")
-    }
-    val range = timeRangeLabel(cell)
-    val body = if (parts.isEmpty()) "no burn" else parts.joinToString(" · ")
-    val flags = buildString {
-        if (cell.hasWallHit) append(" · Wall hit")
-        if (cell.hasReset) append(" · Reset")
-    }
-    return "$range · $body$flags"
-}
-
-private fun quiltCallout(cell: ActivityCell): String {
-    val flags = buildString {
-        if (cell.hasWallHit) append(" · Wall hit")
-        if (cell.hasReset) append(" · Reset")
-    }
-    if (cell.totalDelta <= 0.0 && flags.isEmpty()) {
-        return "${cell.tooltipDateLabel} · no burn recorded"
-    }
-    return "-${cell.totalDelta.roundToInt()}% used on ${cell.tooltipDateLabel}$flags"
-}
-
-private fun timeRangeLabel(cell: ActivityCell): String {
-    val start = parseInstantOrNull(cell.startAt)
-    val end = parseInstantOrNull(cell.endAt)
-    if (start == null || end == null) return cell.shortLabel
-    val zone = ZoneId.systemDefault()
-    return "${HHMM_FORMAT.format(start.atZone(zone))}–${HHMM_FORMAT.format(end.atZone(zone))}"
 }
 
 @Composable
@@ -380,136 +360,169 @@ private fun LedSpectrum(
     selectedIndex: Int?,
     onSelectIndex: (Int) -> Unit
 ) {
-    val visibleCells = if (board.cells.size > MAX_LED_COLUMNS) {
-        board.cells.takeLast(MAX_LED_COLUMNS)
-    } else {
-        board.cells
+    val visibleCells = remember(board.cells) {
+        // Never cap the columns: the tallest one must be the busiest bin.
+        board.cells.filterNot { it.isFuture }
     }
-    val offset = board.cells.size - visibleCells.size
     val unlit = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
     val highlight = MaterialTheme.colorScheme.primary
+    val currentOnSelect by rememberUpdatedState(onSelectIndex)
+    val textMeasurer = rememberTextMeasurer()
+    val labelStyle = TextStyle(
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontSize = 9.sp
+    )
+    val summary = remember(visibleCells) {
+        val peak = visibleCells.maxOfOrNull { it.totalDelta } ?: 0.0
+        val wallHits = visibleCells.count { it.hasWallHit }
+        val resets = visibleCells.count { it.hasReset }
+        buildString {
+            append("Activity LED chart, ${visibleCells.size} intervals. ")
+            append("Busiest ${formatPointValue(peak)} points.")
+            if (wallHits > 0) append(" $wallHits near limit.")
+            if (resets > 0) append(" $resets reset${if (resets == 1) "" else "s"}.")
+        }
+    }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(128.dp)
-            .pointerInput(visibleCells, offset) {
-                detectTapGestures { tap ->
-                    if (visibleCells.isEmpty()) return@detectTapGestures
-                    val columnWidth = size.width.toFloat() / visibleCells.size
-                    val local = (tap.x / columnWidth).toInt().coerceIn(0, visibleCells.lastIndex)
-                    onSelectIndex(offset + local)
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(132.dp)
+                .pointerInput(visibleCells) {
+                    detectTapGestures { tap ->
+                        if (visibleCells.isEmpty()) return@detectTapGestures
+                        val columnWidth = size.width.toFloat() / visibleCells.size
+                        val local = (tap.x / columnWidth).toInt()
+                            .coerceIn(0, visibleCells.lastIndex)
+                        currentOnSelect(visibleCells[local].index)
+                    }
+                }
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = summary }
+            ) {
+                if (visibleCells.isEmpty()) return@Canvas
+                val columnWidth = size.width / visibleCells.size
+                val laneHeight = 2.dp.toPx()
+                val laneGap = 2.dp.toPx()
+                val topGap = 2.dp.toPx()
+                val markerArea = topGap + laneHeight * 2 + laneGap * 2
+                val usageHeight = (size.height - markerArea).coerceAtLeast(1f)
+                val rowHeight = usageHeight / DOT_ROWS
+                val dotRadius = min(columnWidth * 0.30f, rowHeight * 0.31f)
+                val coralLaneTop = usageHeight + topGap
+                val amberLaneTop = coralLaneTop + laneHeight + laneGap
+                val markerWidth = columnWidth * 0.60f
+
+                visibleCells.forEachIndexed { localIndex, cell ->
+                    val centerX = columnWidth * (localIndex + 0.5f)
+                    repeat(DOT_ROWS) { row ->
+                        drawCircle(
+                            color = unlit,
+                            radius = dotRadius,
+                            center = Offset(
+                                centerX,
+                                usageHeight - rowHeight * (row + 0.5f)
+                            )
+                        )
+                    }
+
+                    val stacks = if (selectedProviderId == null) {
+                        listOf(
+                            cell.agyDots to ProviderAgy,
+                            cell.openCodeDots to ProviderOpenCode,
+                            cell.grokDots to ProviderGrok,
+                            cell.claudeDots to ProviderClaude
+                        )
+                    } else {
+                        listOf(
+                            dotsForProvider(cell, selectedProviderId) to
+                                providerHue(selectedProviderId)
+                        )
+                    }
+                    var startRow = 0
+                    stacks.forEach { (count, color) ->
+                        drawProviderStack(
+                            centerX = centerX,
+                            usageHeight = usageHeight,
+                            rowHeight = rowHeight,
+                            dotRadius = dotRadius,
+                            startRow = startRow,
+                            count = count,
+                            color = color
+                        )
+                        startRow += count
+                    }
+
+                    val markerLeft = centerX - markerWidth / 2f
+                    if (cell.hasWallHit) {
+                        drawRect(
+                            color = QuotaCoral,
+                            topLeft = Offset(markerLeft, coralLaneTop),
+                            size = Size(markerWidth, laneHeight)
+                        )
+                    }
+                    if (cell.hasReset) {
+                        drawRect(
+                            color = QuotaAmber,
+                            topLeft = Offset(markerLeft, amberLaneTop),
+                            size = Size(markerWidth, laneHeight)
+                        )
+                    }
+
+                    if (selectedIndex == cell.index) {
+                        drawRoundRect(
+                            color = highlight,
+                            topLeft = Offset(centerX - columnWidth * 0.42f, 0f),
+                            size = Size(columnWidth * 0.84f, size.height),
+                            cornerRadius = CornerRadius(3.dp.toPx()),
+                            style = Stroke(width = 1.4.dp.toPx())
+                        )
+                    }
                 }
             }
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(14.dp)
+        ) {
             if (visibleCells.isEmpty()) return@Canvas
             val columnWidth = size.width / visibleCells.size
-            val rowHeight = size.height / DOT_ROWS
-            val dotRadius = min(columnWidth * 0.30f, rowHeight * 0.31f)
-
-            visibleCells.forEachIndexed { localIndex, cell ->
-                val centerX = columnWidth * (localIndex + 0.5f)
-                val provider = selectedProviderId ?: cell.dominantProviderId
-                val hue = providerHue(provider)
-                val litCount = when {
-                    selectedProviderId == null -> cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
-                    selectedProviderId == "agy" -> cell.agyDots
-                    selectedProviderId == "opencode" -> cell.openCodeDots
-                    selectedProviderId == "grok" -> cell.grokDots
-                    selectedProviderId == "claude" -> cell.claudeDots
-                    else -> cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
-                }.coerceIn(0, DOT_ROWS)
-
-                // Base track dots.
-                repeat(DOT_ROWS) { row ->
-                    val cy = size.height - rowHeight * (row + 0.5f)
-                    drawCircle(
-                        color = unlit,
-                        radius = dotRadius,
-                        center = Offset(centerX, cy)
-                    )
-                }
-
-                // Provider dot stack, bottom-up (cyan -> violet -> emerald -> coral in All mode).
-                if (selectedProviderId == null) {
-                    drawProviderStack(
-                        centerX = centerX,
-                        rowHeight = rowHeight,
-                        dotRadius = dotRadius,
-                        startRow = 0,
-                        count = cell.agyDots,
-                        color = LedAgy
-                    )
-                    drawProviderStack(
-                        centerX = centerX,
-                        rowHeight = rowHeight,
-                        dotRadius = dotRadius,
-                        startRow = cell.agyDots,
-                        count = cell.openCodeDots,
-                        color = ChronoOpenCode
-                    )
-                    drawProviderStack(
-                        centerX = centerX,
-                        rowHeight = rowHeight,
-                        dotRadius = dotRadius,
-                        startRow = cell.agyDots + cell.openCodeDots,
-                        count = cell.grokDots,
-                        color = QuotaEmerald
-                    )
-                    drawProviderStack(
-                        centerX = centerX,
-                        rowHeight = rowHeight,
-                        dotRadius = dotRadius,
-                        startRow = cell.agyDots + cell.openCodeDots + cell.grokDots,
-                        count = cell.claudeDots,
-                        color = ChronoClaude
-                    )
-                } else {
-                    drawProviderStack(
-                        centerX = centerX,
-                        rowHeight = rowHeight,
-                        dotRadius = dotRadius,
-                        startRow = 0,
-                        count = litCount,
-                        color = hue
-                    )
-                }
-
-                // Coral cap on a wall hit.
-                if (cell.hasWallHit) {
-                    drawCircle(
-                        color = QuotaCoral,
-                        radius = dotRadius * 1.12f,
-                        center = Offset(centerX, rowHeight * 0.5f)
-                    )
-                }
-
-                // Subtle reset marker beneath the column.
-                if (cell.hasReset) {
-                    drawRect(
-                        color = QuotaAmber,
-                        topLeft = Offset(centerX - columnWidth * 0.30f, size.height - 1.5.dp.toPx()),
-                        size = Size(columnWidth * 0.60f, 1.5.dp.toPx())
-                    )
-                }
-
-                if (selectedIndex == offset + localIndex) {
-                    drawRoundRect(
-                        color = highlight,
-                        topLeft = Offset(centerX - columnWidth * 0.42f, 0f),
-                        size = Size(columnWidth * 0.84f, size.height),
-                        cornerRadius = CornerRadius(3.dp.toPx()),
-                        style = Stroke(width = 1.4.dp.toPx())
-                    )
+            val gap = 6.dp.toPx()
+            val layouts = visibleCells.map { textMeasurer.measure(it.axisLabel, labelStyle) }
+            val maxLabelWidth = layouts.maxOf { it.size.width }.toFloat()
+            val step = ceil((maxLabelWidth + gap) / columnWidth).toInt().coerceAtLeast(1)
+            var previousRight = Float.NEGATIVE_INFINITY
+            (step / 2 until visibleCells.size step step).forEach { idx ->
+                val layout = layouts[idx]
+                val centerX = columnWidth * (idx + 0.5f)
+                val x = (centerX - layout.size.width / 2f)
+                    .coerceIn(0f, (size.width - layout.size.width).coerceAtLeast(0f))
+                if (x >= previousRight + gap) {
+                    drawText(layout, topLeft = Offset(x, 0f))
+                    previousRight = x + layout.size.width
                 }
             }
         }
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProviderStack(
+private fun dotsForProvider(cell: ActivityCell, providerId: String): Int = when (providerId.lowercase()) {
+    "agy" -> cell.agyDots
+    "opencode", "opencode_go" -> cell.openCodeDots
+    "grok" -> cell.grokDots
+    "claude" -> cell.claudeDots
+    else -> cell.agyDots + cell.openCodeDots + cell.grokDots + cell.claudeDots
+}
+
+private fun DrawScope.drawProviderStack(
     centerX: Float,
+    usageHeight: Float,
     rowHeight: Float,
     dotRadius: Float,
     startRow: Int,
@@ -522,7 +535,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProviderStack(
         drawCircle(
             color = color.copy(alpha = 0.95f),
             radius = dotRadius,
-            center = Offset(centerX, size.height - rowHeight * (row + 0.5f))
+            center = Offset(centerX, usageHeight - rowHeight * (row + 0.5f))
         )
     }
 }
@@ -535,61 +548,115 @@ private fun ActivityQuilt(
     selectedIndex: Int?,
     onSelectIndex: (Int) -> Unit
 ) {
-    val rows: Int
+    val baseRows: Int
     val columns: Int
-    val quiltHeight = when (range) {
-        ActivityRange.D30 -> {
-            rows = 5
-            columns = 7
-            150.dp
-        }
-        ActivityRange.D7 -> {
-            rows = 4
-            columns = 7
-            120.dp
+    val baseHeight: Dp
+    when (range) {
+        ActivityRange.H5 -> {
+            baseRows = 5
+            columns = 4
+            baseHeight = 148.dp
         }
         ActivityRange.H24 -> {
-            rows = 4
+            baseRows = 4
             columns = 6
-            120.dp
+            baseHeight = 148.dp
         }
-        ActivityRange.H5 -> {
-            rows = 2
-            columns = 10
-            64.dp
+        ActivityRange.D7 -> {
+            baseRows = 7
+            columns = 4
+            baseHeight = 178.dp
+        }
+        ActivityRange.D30 -> {
+            baseRows = 5
+            columns = 7
+            baseHeight = 168.dp
+        }
+    }
+    val rows = maxOf(baseRows, (board.cells.size + columns - 1) / columns)
+    val gridHeight = baseHeight * (rows.toFloat() / baseRows)
+    val rowLabels = remember(board.cells, columns, rows) {
+        List(rows) { row -> board.cells.getOrNull(row * columns)?.axisLabel.orEmpty() }
+    }
+    val columnLabels = remember(range, board.cells) {
+        when (range) {
+            ActivityRange.H5 -> listOf("+0m", "+15m", "+30m", "+45m")
+            ActivityRange.H24 -> listOf("+0h", "+1h", "+2h", "+3h", "+4h", "+5h")
+            ActivityRange.D7 -> List(4) { column ->
+                val label = board.cells.getOrNull(column)?.let(::localStartTimeLabel).orEmpty()
+                if (startsNextDay(board.cells, column)) "$label +1d" else label
+            }
+            ActivityRange.D30 -> listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
         }
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(quiltHeight),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        repeat(rows) { row ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                repeat(columns) { column ->
-                    val cellIndex = if (range == ActivityRange.D7) {
-                        column * rows + row
-                    } else {
-                        row * columns + column
-                    }
-                    val cell = board.cells.getOrNull(cellIndex)
-                    QuiltCell(
-                        cell = cell,
-                        cellIndex = cellIndex,
-                        selectedProviderId = selectedProviderId,
-                        isSelected = selectedIndex == cellIndex,
-                        onClick = { onSelectIndex(cellIndex) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Spacer(modifier = Modifier.width(ROW_LABEL_WIDTH))
+            columnLabels.forEach { label ->
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        softWrap = false
                     )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(gridHeight),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            repeat(rows) { row ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = rowLabels.getOrElse(row) { "" },
+                        modifier = Modifier.width(ROW_LABEL_WIDTH),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    repeat(columns) { column ->
+                        val cellIndex = row * columns + column
+                        val cell = board.cells.getOrNull(cellIndex)
+                        QuiltCell(
+                            cell = cell,
+                            range = range,
+                            selectedProviderId = selectedProviderId,
+                            isSelected = selectedIndex == cellIndex &&
+                                cell != null && !cell.isFuture,
+                            onClick = { onSelectIndex(cellIndex) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        )
+                    }
                 }
             }
         }
@@ -599,101 +666,230 @@ private fun ActivityQuilt(
 @Composable
 private fun QuiltCell(
     cell: ActivityCell?,
-    cellIndex: Int,
+    range: ActivityRange,
     selectedProviderId: String?,
     isSelected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val provider = selectedProviderId ?: cell?.dominantProviderId
-    val hue = providerHue(provider)
+    val isFuture = cell?.isFuture == true
     val level = cell?.intensityLevel ?: 0
+    val fill = if (isFuture) Color.Transparent else quiltLevelColor(level, selectedProviderId)
+    val interactive = cell != null && !isFuture
+    val description = when {
+        cell == null -> "Empty"
+        isFuture -> "Future"
+        else -> formatActivityCallout(cell, range)
+    }
+    val shape = RoundedCornerShape(4.dp)
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .then(
+                    if (isSelected) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(2.dp)
+                .clip(shape)
+                .background(fill)
+                .then(if (interactive) Modifier.clickable(onClick = onClick) else Modifier)
+                .semantics { contentDescription = description }
+        )
+        QuiltMarkers(
+            hasWallHit = cell?.hasWallHit == true && !isFuture,
+            hasReset = cell?.hasReset == true && !isFuture
+        )
+    }
+}
+
+@Composable
+private fun QuiltMarkers(
+    hasWallHit: Boolean,
+    hasReset: Boolean
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(5.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(if (hasWallHit) QuotaCoral else Color.Transparent)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(if (hasReset) QuotaAmber else Color.Transparent)
+        )
+    }
+}
+
+@Composable
+private fun quiltLevelColor(level: Int, providerId: String?): Color {
+    if (level <= 0) return MaterialTheme.colorScheme.surfaceContainerHigh
+    val base = if (providerId != null) providerHue(providerId) else MaterialTheme.colorScheme.onSurface
     val alpha = when (level) {
-        0 -> 0f
         1 -> 0.20f
         2 -> 0.40f
         3 -> 0.65f
         else -> 0.95f
     }
-    val background = if (level == 0) {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    } else {
-        hue.copy(alpha = alpha)
-    }
+    return base.copy(alpha = alpha)
+}
 
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(background)
-            .then(
-                if (isSelected) {
-                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
-                } else {
-                    Modifier
-                }
-            )
-            .clickable(enabled = cell != null, onClick = onClick),
-        contentAlignment = Alignment.Center
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActivityLegend(
+    viewMode: ActivityViewMode,
+    providerIds: List<String>,
+    selectedProviderId: String?
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (cell?.hasReset == true) {
-            Text(
-                text = "↺",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (level >= 3) Color.Black.copy(alpha = 0.72f)
-                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold
-            )
+        if (viewMode == ActivityViewMode.LED_SPECTRUM) {
+            providerIds.forEach { providerId ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(providerHue(providerId))
+                    )
+                    LegendText(providerShortLabel(providerId))
+                }
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                LegendText("Less")
+                (0..4).forEach { level ->
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(quiltLevelColor(level, selectedProviderId))
+                    )
+                }
+                LegendText("More", modifier = Modifier.padding(start = 2.dp))
+            }
         }
-        if (cell?.hasWallHit == true) {
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(2.dp)
-                    .size(4.dp)
-                    .clip(CircleShape)
+                    .width(10.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(1.dp))
                     .background(QuotaCoral)
             )
+            LegendText("10% or less left")
         }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(10.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(QuotaAmber)
+            )
+            LegendText("Limit reset")
+        }
+        LegendText("Points = % of each limit used, added up. Not tokens.")
     }
 }
 
 @Composable
-private fun QuiltLegend(providerId: String?) {
-    val legendHue = if (providerId != null) providerHue(providerId) else QuotaEmerald
+private fun LegendText(
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    Text(
+        text = text,
+        modifier = modifier,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontSize = 9.sp
+    )
+}
+
+@Composable
+private fun ActivityFooter(board: ActivityBoardModel) {
+    val counts = buildList {
+        if (board.wallHitCount > 0) add("${board.wallHitCount} near limit")
+        if (board.resetCount > 0) {
+            add("${board.resetCount} reset${if (board.resetCount == 1) "" else "s"}")
+        }
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
-        verticalAlignment = Alignment.CenterVertically
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(
-            text = "Less",
-            style = MaterialTheme.typography.labelSmall,
+            text = if (board.peakDelta > 0.0) {
+                "Busiest: ${formatPointValue(board.peakDelta)} pts"
+            } else {
+                "No use"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 8.sp
+            fontSize = 9.sp,
+            maxLines = 1
         )
-        (0..4).forEach { level ->
-            Box(
-                modifier = Modifier
-                    .padding(start = 3.dp)
-                    .size(10.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(
-                        if (level == 0) MaterialTheme.colorScheme.surfaceContainerHighest
-                        else legendHue.copy(alpha = 0.15f + level * 0.20f)
-                    )
+        if (counts.isNotEmpty()) {
+            Text(
+                text = counts.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 9.sp,
+                maxLines = 1
             )
         }
-        Text(
-            text = "More",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 8.sp,
-            modifier = Modifier.padding(start = 4.dp)
-        )
     }
 }
 
+private fun localStartTimeLabel(cell: ActivityCell): String {
+    val instant = parseInstantOrNull(cell.startAt) ?: return cell.shortLabel
+    return HHMM_FORMAT.format(instant.atZone(ZoneId.systemDefault()))
+}
+
+/** True when a 7d column falls on the day after its row label. */
+private fun startsNextDay(cells: List<ActivityCell>, column: Int): Boolean {
+    val zone = ZoneId.systemDefault()
+    val rowDay = cells.firstOrNull()?.let { parseInstantOrNull(it.startAt) }?.atZone(zone)?.toLocalDate()
+    val day = cells.getOrNull(column)?.let { parseInstantOrNull(it.startAt) }?.atZone(zone)?.toLocalDate()
+    return rowDay != null && day != null && day.isAfter(rowDay)
+}
+
 private val HHMM_FORMAT = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val ROW_LABEL_WIDTH = 38.dp
 private const val DOT_ROWS = 10
-private const val MAX_LED_COLUMNS = 30

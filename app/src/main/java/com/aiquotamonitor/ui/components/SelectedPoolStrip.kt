@@ -28,9 +28,12 @@ import com.aiquotamonitor.domain.model.QuotaBucket
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
 import com.aiquotamonitor.domain.model.grokLeaseLabel
+import com.aiquotamonitor.ui.theme.ProviderClaude
+import com.aiquotamonitor.ui.theme.ProviderGrok
 import com.aiquotamonitor.ui.theme.QuotaAmber
 import com.aiquotamonitor.ui.theme.QuotaCyan
 import com.aiquotamonitor.ui.theme.QuotaEmerald
+import com.aiquotamonitor.ui.theme.providerHue
 import kotlin.math.roundToInt
 
 /**
@@ -100,7 +103,7 @@ fun SelectedPoolStrip(
                 Text(
                     text = "CLAUDE",
                     style = MaterialTheme.typography.labelSmall,
-                    color = ChronoClaude,
+                    color = ProviderClaude,
                     fontWeight = FontWeight.Bold,
                     fontSize = 10.sp,
                     letterSpacing = 0.6.sp
@@ -142,7 +145,7 @@ fun SelectedPoolStrip(
                                 .width(5.dp)
                                 .height(20.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(ChronoClaude)
+                                .background(ProviderClaude)
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -271,7 +274,7 @@ fun SelectedPoolStrip(
                     .clip(RoundedCornerShape(5.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainer)
             ) {
-                val colors = listOf(ChronoGrok, Color(0xFF3DDC97), QuotaCyan, QuotaAmber)
+                val colors = listOf(ProviderGrok, Color(0xFF3DDC97), QuotaCyan, QuotaAmber)
                 selectedBucket.productBreakdown.forEachIndexed { index, product ->
                     val weight = product.usagePercent.toFloat().coerceAtLeast(0.5f)
                     Box(

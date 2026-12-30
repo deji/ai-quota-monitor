@@ -9,7 +9,6 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.max
 import kotlin.math.roundToInt
 
 /** One normalized column or quilt cell in the activity board. */
@@ -31,10 +30,12 @@ data class ActivityCell(
     val claudeDots: Int,
     val hasWallHit: Boolean,
     val hasReset: Boolean,
-    val dominantProviderId: String?
+    val dominantProviderId: String?,
+    val isFuture: Boolean = false,
+    val axisLabel: String = ""
 )
 
-/** Pure, deterministic view model for the Burst Spectrum / GitHub Quilt. */
+/** Pure, deterministic view model for the Activity Board's LED and Quilt views. */
 data class ActivityBoardModel(
     val range: ActivityRange,
     val cells: List<ActivityCell> = emptyList(),
@@ -94,6 +95,7 @@ object ActivityAggregator {
             )
         }
 
+        val capturedAt = parseInstant(snapshot.capturedAt)
         val rawCells = bins.mapIndexed { index, bin ->
             buildCell(
                 index = index,
@@ -101,22 +103,26 @@ object ActivityAggregator {
                 range = range,
                 relevantBucketIds = relevantBucketIds,
                 bucketProvider = bucketProvider,
-                zone = zone
+                zone = zone,
+                capturedAt = capturedAt
             )
         }
 
         val peakDelta = rawCells.maxOfOrNull { it.totalDelta } ?: 0.0
         val cells = rawCells.map { cell -> quantize(cell, peakDelta) }
 
+        val nonFutureCells = cells.filterNot { it.isFuture }
         val activeCount = cells.count { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit }
         val resetCount = cells.count { it.hasReset }
         val wallHitCount = cells.count { it.hasWallHit }
-        val defaultIndex = cells
+        val defaultIndex = nonFutureCells
             .filter { it.totalDelta > 0.0 }
             .maxByOrNull { it.totalDelta }
             ?.index
-            ?: cells.lastOrNull { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit }?.index
-            ?: cells.lastIndex.coerceAtLeast(0)
+            ?: nonFutureCells.lastOrNull { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit }?.index
+            ?: nonFutureCells.lastOrNull()?.index
+            ?: cells.firstOrNull()?.index
+            ?: 0
 
         return ActivityBoardModel(
             range = range,
@@ -138,7 +144,8 @@ object ActivityAggregator {
         range: ActivityRange,
         relevantBucketIds: Set<String>,
         bucketProvider: Map<String, String>,
-        zone: ZoneId
+        zone: ZoneId,
+        capturedAt: Instant?
     ): ActivityCell {
         var agyDelta = 0.0
         var openCodeDelta = 0.0
@@ -160,13 +167,15 @@ object ActivityAggregator {
         val hasReset = bin.resets.any { it in relevantBucketIds }
 
         val labels = labelsFor(bin, range, zone)
+        val startInstant = parseInstant(bin.startAt)
+        val isFuture = startInstant != null && capturedAt != null && startInstant.isAfter(capturedAt)
 
         return ActivityCell(
             index = index,
             startAt = bin.startAt,
             endAt = bin.endAt,
-            shortLabel = labels.first,
-            tooltipDateLabel = labels.second,
+            shortLabel = labels.shortLabel,
+            tooltipDateLabel = labels.tooltipDateLabel,
             totalDelta = roundToTenth(totalDelta),
             agyDelta = roundToTenth(agyDelta),
             openCodeDelta = roundToTenth(openCodeDelta),
@@ -179,15 +188,15 @@ object ActivityAggregator {
             claudeDots = 0,
             hasWallHit = hasWallHit,
             hasReset = hasReset,
-            dominantProviderId = dominantProvider(agyDelta, openCodeDelta, grokDelta, claudeDelta)
+            dominantProviderId = dominantProvider(agyDelta, openCodeDelta, grokDelta, claudeDelta),
+            isFuture = isFuture,
+            axisLabel = labels.axisLabel
         )
     }
 
     private fun quantize(cell: ActivityCell, peakDelta: Double): ActivityCell {
         if (cell.totalDelta <= 0.0) {
-            return cell.copy(
-                intensityLevel = if (cell.hasWallHit || cell.hasReset) 1 else 0
-            )
+            return cell.copy(intensityLevel = 0)
         }
         val level = if (peakDelta <= 0.0) {
             1
@@ -211,29 +220,30 @@ object ActivityAggregator {
     }
 
     /**
-     * Partition up to ten LED dots across the providers. A provider only
-     * receives dots when it burned something in the bin, and the busiest
-     * provider always keeps at least one.
+     * Column height is proportional to total use: total dots =
+     * round(total / peak * 10), clamped to 1..10 when total > 0. The dots are
+     * split between providers by largest remainder so they always add up to
+     * the total and a tiny provider may legitimately get zero dots.
      */
     private fun providerDots(agy: Double, openCode: Double, grok: Double, claude: Double, peak: Double): IntArray {
-        if (peak <= 0.0) return intArrayOf(0, 0, 0, 0)
-        val dots = intArrayOf(
-            dotsFor(agy, peak),
-            dotsFor(openCode, peak),
-            dotsFor(grok, peak),
-            dotsFor(claude, peak)
+        val values = doubleArrayOf(agy, openCode, grok, claude)
+        val total = values.sum()
+        if (total <= 0.0) return intArrayOf(0, 0, 0, 0)
+        val totalDots = if (peak <= 0.0) {
+            1
+        } else {
+            ((total / peak) * MAX_LED_DOTS).roundToInt().coerceIn(1, MAX_LED_DOTS)
+        }
+        val exact = DoubleArray(values.size) { values[it] / total * totalDots }
+        val dots = IntArray(values.size) { exact[it].toInt() }
+        val remaining = totalDots - dots.sum()
+        val order = values.indices.sortedWith(
+            compareByDescending<Int> { exact[it] - dots[it] }.thenBy { it }
         )
-        while (dots.sum() > MAX_LED_DOTS) {
-            val largest = dots.indices.maxByOrNull { dots[it] } ?: break
-            if (dots[largest] <= 1) break
-            dots[largest] -= 1
+        repeat(remaining) { slot ->
+            dots[order[slot % order.size]] += 1
         }
         return dots
-    }
-
-    private fun dotsFor(value: Double, peak: Double): Int {
-        if (value <= 0.0 || peak <= 0.0) return 0
-        return max(1, ((value / peak) * MAX_LED_DOTS).roundToInt())
     }
 
     private fun dominantProvider(agy: Double, openCode: Double, grok: Double, claude: Double): String? {
@@ -300,29 +310,47 @@ object ActivityAggregator {
         ActivityRange.D30 -> window30d
     }
 
-    private fun labelsFor(bin: ActivityBin, range: ActivityRange, zone: ZoneId): Pair<String, String> {
+    private data class CellLabels(
+        val shortLabel: String,
+        val tooltipDateLabel: String,
+        val axisLabel: String
+    )
+
+    private fun labelsFor(bin: ActivityBin, range: ActivityRange, zone: ZoneId): CellLabels {
         val start = parseInstant(bin.startAt)
         val end = parseInstant(bin.endAt)
         if (start == null) {
-            return bin.startAt to bin.startAt
+            return CellLabels(bin.startAt, bin.startAt, bin.startAt)
         }
         val startZoned = start.atZone(zone)
         return when (range) {
             ActivityRange.H5, ActivityRange.H24 -> {
                 val short = TIME_FORMAT.format(startZoned)
                 val endLabel = end?.let { TIME_FORMAT.format(it.atZone(zone)) } ?: short
-                short to "$short–$endLabel · ${DAY_FORMAT.format(startZoned)}"
+                CellLabels(
+                    shortLabel = short,
+                    tooltipDateLabel = "$short–$endLabel · ${DAY_FORMAT.format(startZoned)}",
+                    axisLabel = short
+                )
             }
             ActivityRange.D7 -> {
                 val period = PERIOD_LABELS[(startZoned.hour / 6).coerceIn(0, PERIOD_LABELS.lastIndex)]
-                period to "${DAY_OF_WEEK_FORMAT.format(startZoned)} · $period"
+                CellLabels(
+                    shortLabel = period,
+                    tooltipDateLabel = "${DAY_OF_WEEK_FORMAT.format(startZoned)} · $period",
+                    axisLabel = DAY_SHORT_DATE_FORMAT.format(startZoned)
+                )
             }
             ActivityRange.D30 -> {
                 // window30d bins are Monday 00:00 UTC..Sunday 24:00 UTC calendar days,
                 // so format labels in UTC to keep 5x7 weekday columns and dates aligned.
                 val startUtc = start.atZone(ZoneOffset.UTC)
                 val short = MONTH_DAY_FORMAT.format(startUtc)
-                short to DAY_DATE_FORMAT.format(startUtc)
+                CellLabels(
+                    shortLabel = short,
+                    tooltipDateLabel = DAY_DATE_FORMAT.format(startUtc),
+                    axisLabel = short
+                )
             }
         }
     }
@@ -340,6 +368,74 @@ object ActivityAggregator {
     private val TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
     private val DAY_FORMAT = DateTimeFormatter.ofPattern("EEE MMM d", Locale.US)
     private val DAY_OF_WEEK_FORMAT = DateTimeFormatter.ofPattern("EEE", Locale.US)
+    private val DAY_SHORT_DATE_FORMAT = DateTimeFormatter.ofPattern("EEE d", Locale.US)
     private val MONTH_DAY_FORMAT = DateTimeFormatter.ofPattern("MMM d", Locale.US)
     private val DAY_DATE_FORMAT = DateTimeFormatter.ofPattern("EEE MMM d", Locale.US)
+}
+
+/** Rounds to whole points, but a positive value below one point reads "<1". */
+internal fun formatPointValue(value: Double): String {
+    if (value <= 0.0) return "0"
+    val rounded = value.roundToInt()
+    return if (rounded == 0) "<1" else rounded.toString()
+}
+
+/**
+ * Shared callout text for the LED and Quilt views:
+ * `22:12–23:12 · 23 pts · AGY 17 · OpenCode 6`, plus ` · 10% or less left`
+ * and/or ` · Reset` when flagged. Idle bins read `<label> · No use`.
+ */
+internal fun formatActivityCallout(
+    cell: ActivityCell,
+    range: ActivityRange,
+    zone: ZoneId = ZoneId.systemDefault()
+): String {
+    val label = activityCalloutLabel(cell, range, zone)
+    val parts = mutableListOf(label)
+    if (cell.totalDelta > 0.0) {
+        parts += "${formatPointValue(cell.totalDelta)} pts"
+        if (cell.agyDelta > 0.0) parts += "AGY ${formatPointValue(cell.agyDelta)}"
+        if (cell.openCodeDelta > 0.0) parts += "OpenCode ${formatPointValue(cell.openCodeDelta)}"
+        if (cell.grokDelta > 0.0) parts += "Grok ${formatPointValue(cell.grokDelta)}"
+        if (cell.claudeDelta > 0.0) parts += "Claude ${formatPointValue(cell.claudeDelta)}"
+    } else {
+        parts += "No use"
+    }
+    if (cell.hasWallHit) parts += "10% or less left"
+    if (cell.hasReset) parts += "Reset"
+    return parts.joinToString(" · ")
+}
+
+internal fun activityCalloutLabel(
+    cell: ActivityCell,
+    range: ActivityRange,
+    zone: ZoneId = ZoneId.systemDefault()
+): String = when (range) {
+    ActivityRange.H5, ActivityRange.H24 -> localTimeRangeLabel(cell, zone) ?: cell.shortLabel
+    ActivityRange.D7 -> {
+        val start = parseInstantOrNull(cell.startAt)
+        val timeRange = localTimeRangeLabel(cell, zone)
+        if (start == null || timeRange == null) {
+            cell.tooltipDateLabel
+        } else {
+            "${CALLOUT_DAY_OF_WEEK_FORMAT.format(start.atZone(zone))} $timeRange"
+        }
+    }
+    ActivityRange.D30 -> cell.tooltipDateLabel
+}
+
+private fun localTimeRangeLabel(cell: ActivityCell, zone: ZoneId): String? {
+    val start = parseInstantOrNull(cell.startAt) ?: return null
+    val startLabel = CALLOUT_TIME_FORMAT.format(start.atZone(zone))
+    val end = parseInstantOrNull(cell.endAt) ?: return startLabel
+    return "$startLabel–${CALLOUT_TIME_FORMAT.format(end.atZone(zone))}"
+}
+
+private val CALLOUT_TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val CALLOUT_DAY_OF_WEEK_FORMAT = DateTimeFormatter.ofPattern("EEE", Locale.US)
+
+private fun parseInstantOrNull(iso: String): Instant? = try {
+    Instant.parse(iso)
+} catch (_: Exception) {
+    null
 }
