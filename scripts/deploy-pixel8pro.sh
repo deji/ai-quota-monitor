@@ -238,7 +238,8 @@ adb_log_appended_since() {
 # logs `No route to host` even though the phone answers a plain socket. Detect that,
 # restart the adb server once, and fail before spending a single-use pairing code.
 ensure_adb_server_can_reach() {
-  local ip="${1%:*}"
+  local pair_ep="${1:-}"
+  local ip="${pair_ep%:*}"
   # Never touch the pairing port itself: adb keeps retrying a connect there until the phone
   # closes the pairing dialog, which wastes the code (#67). A closed port on the same address
   # still tells "No route to host" (blocked) from "Connection refused" (reachable).
