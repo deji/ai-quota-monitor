@@ -795,6 +795,34 @@ class TestRepoFreeOfSecretsAndPersonalIdentifiers(unittest.TestCase):
             "AQM-LINT-012: collector-only testing comments need an explicit opt-out",
         )
 
+        # AQM-LINT-014: provider identity hex values live only in ui/theme/Color.kt
+        provider_hexes = ("A78BFA", "F472B6", "5DC3F0", "F08A5D", "38BDF8", "22D3EE")
+        color_kt_path = os.path.join(
+            app_main,
+            "java",
+            "com",
+            "aiquotamonitor",
+            "ui",
+            "theme",
+            "Color.kt",
+        )
+        for root, _, files in os.walk(app_main):
+            for f in files:
+                if not f.endswith(".kt"):
+                    continue
+                full_path = os.path.join(root, f)
+                if os.path.abspath(full_path) == os.path.abspath(color_kt_path):
+                    continue
+                rel_path = os.path.relpath(full_path, self.repo_root)
+                with open(full_path, "r", encoding="utf-8") as fh:
+                    code = fh.read().upper()
+                for hex_value in provider_hexes:
+                    self.assertNotIn(
+                        hex_value,
+                        code,
+                        f"AQM-LINT-014: provider hex {hex_value} must appear only in ui/theme/Color.kt ({rel_path})",
+                    )
+
     def test_widget_layout_child_cap_and_compact_fill(self):
         """AQM-LINT-013: Glance's 10-child Column cap and full-height 2x2 bento cells."""
         widget_dir = os.path.join(

@@ -39,12 +39,13 @@ import com.aiquotamonitor.domain.model.QuotaBucket
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
 import com.aiquotamonitor.domain.model.WidgetQuotaItem
+import com.aiquotamonitor.ui.theme.ProviderGrok
 import com.aiquotamonitor.ui.theme.QuotaEmerald
+import com.aiquotamonitor.ui.theme.providerHue
 import com.aiquotamonitor.widget.widgetHealthColor
 import kotlin.math.roundToInt
 
 private val SLATE = Color(0xFF94A3B8)
-private val EMERALD = Color(0xFF5CE196)
 private val BENTO_CARD = Color(0xFF1A252A)
 private val BENTO_TRACK = Color(0xFF243338)
 
@@ -412,13 +413,7 @@ private fun WideProviderColumnPreview(
     nowEpochMs: Long,
     modifier: Modifier = Modifier
 ) {
-    val titleColor = when (group.providerId.lowercase()) {
-        "agy" -> Color(0xFF38BDF8)
-        "opencode", "opencode_go" -> Color(0xFFA78BFA)
-        "grok" -> EMERALD
-        "claude" -> Color(0xFFF08A5D)
-        else -> SLATE
-    }
+    val titleColor = providerHue(group.providerId)
 
     Column(
         modifier = modifier
@@ -471,7 +466,7 @@ private fun WideProviderColumnPreview(
                     style = MaterialTheme.typography.labelSmall,
                     fontSize = 8.sp,
                     fontWeight = FontWeight.Bold,
-                    color = EMERALD,
+                    color = QuotaEmerald,
                     maxLines = 1
                 )
             }
@@ -503,7 +498,7 @@ private fun WideProductBreakdownPreview(item: WidgetQuotaItem) {
                     style = MaterialTheme.typography.labelSmall,
                     fontSize = 7.5.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF38BDF8),
+                    color = ProviderGrok,
                     maxLines = 1
                 )
             }

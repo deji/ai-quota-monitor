@@ -40,6 +40,8 @@ import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
 import com.aiquotamonitor.domain.model.WidgetQuotaItem
 import com.aiquotamonitor.ui.MainActivity
+import com.aiquotamonitor.ui.theme.ProviderGrok
+import com.aiquotamonitor.ui.theme.providerHue
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 
@@ -177,13 +179,7 @@ private fun ProviderDeckColumn(
     nowEpochMs: Long,
     modifier: GlanceModifier
 ) {
-    val titleColor = when (group.providerId.lowercase()) {
-        "agy" -> Color(0xFF38BDF8)
-        "opencode", "opencode_go" -> Color(0xFFA78BFA)
-        "grok" -> Color(0xFF5CE196)
-        "claude" -> Color(0xFFF08A5D)
-        else -> Color(0xFF94A3B8)
-    }
+    val titleColor = providerHue(group.providerId)
 
     Column(
         modifier = modifier
@@ -333,7 +329,7 @@ private fun ProductBreakdownBlock(item: WidgetQuotaItem) {
                     text = "${breakdown.usagePercent.roundToInt()}%",
                     maxLines = 1,
                     style = TextStyle(
-                        color = ColorProvider(Color(0xFF38BDF8)),
+                        color = ColorProvider(ProviderGrok),
                         fontSize = 7.5.sp,
                         fontWeight = FontWeight.Bold
                     )

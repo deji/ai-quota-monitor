@@ -40,8 +40,13 @@ import androidx.compose.ui.unit.sp
 import com.aiquotamonitor.domain.model.QuotaBucket
 import com.aiquotamonitor.domain.model.QuotaPolarity
 import com.aiquotamonitor.domain.model.QuotaSnapshot
+import com.aiquotamonitor.ui.theme.ProviderAgy
+import com.aiquotamonitor.ui.theme.ProviderClaude
+import com.aiquotamonitor.ui.theme.ProviderGrok
+import com.aiquotamonitor.ui.theme.ProviderOpenCode
 import com.aiquotamonitor.ui.theme.QuotaAmber
 import com.aiquotamonitor.ui.theme.QuotaCoral
+import com.aiquotamonitor.ui.theme.providerHue
 import com.aiquotamonitor.widget.widgetHealthColor
 import java.time.Instant
 import java.time.ZoneId
@@ -52,21 +57,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-internal val ChronoAgy = Color(0xFF38BDF8)
-internal val ChronoOpenCode = Color(0xFFA78BFA)
-internal val ChronoGrok = Color(0xFF5CE196)
-internal val ChronoClaude = Color(0xFFF08A5D)
-internal val LedAgy = Color(0xFF22D3EE)
-
-internal fun providerHue(providerId: String?): Color = when (providerId) {
-    "agy" -> ChronoAgy
-    "opencode", "opencode_go" -> ChronoOpenCode
-    "grok" -> ChronoGrok
-    "claude" -> ChronoClaude
-    else -> Color(0xFF94A3B8)
-}
-
-internal fun providerShortLabel(providerId: String?): String = when (providerId) {
+internal fun providerShortLabel(providerId: String?): String = when (providerId?.lowercase()) {
     "agy" -> "AGY"
     "opencode", "opencode_go" -> "OpenCode"
     "grok" -> "Grok"
@@ -74,7 +65,7 @@ internal fun providerShortLabel(providerId: String?): String = when (providerId)
     else -> "All"
 }
 
-internal fun providerWedgeLabel(providerId: String?): String = when (providerId) {
+internal fun providerWedgeLabel(providerId: String?): String = when (providerId?.lowercase()) {
     "agy" -> "AGY"
     "opencode", "opencode_go" -> "OPENCODE"
     "grok" -> "GROK"
@@ -378,28 +369,28 @@ fun QuotaChronographCard(
         ) {
             LegendPill(
                 label = "AGY",
-                color = ChronoAgy,
+                color = ProviderAgy,
                 selected = selectedProvider == "agy",
                 modifier = Modifier.weight(0.9f),
                 onClick = { onSelectProvider(if (selectedProvider == "agy") null else "agy") }
             )
             LegendPill(
                 label = "OpenCode",
-                color = ChronoOpenCode,
+                color = ProviderOpenCode,
                 selected = selectedProvider == "opencode",
                 modifier = Modifier.weight(1.35f),
                 onClick = { onSelectProvider(if (selectedProvider == "opencode") null else "opencode") }
             )
             LegendPill(
                 label = "Grok",
-                color = ChronoGrok,
+                color = ProviderGrok,
                 selected = selectedProvider == "grok",
                 modifier = Modifier.weight(0.9f),
                 onClick = { onSelectProvider(if (selectedProvider == "grok") null else "grok") }
             )
             LegendPill(
                 label = "Claude",
-                color = ChronoClaude,
+                color = ProviderClaude,
                 selected = selectedProvider == "claude",
                 modifier = Modifier.weight(1.1f),
                 onClick = { onSelectProvider(if (selectedProvider == "claude") null else "claude") }

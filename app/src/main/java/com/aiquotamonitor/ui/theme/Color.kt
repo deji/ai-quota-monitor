@@ -19,6 +19,22 @@ val QuotaCyan = Color(0xFF80D4DC) // Primed / Ready / Active
 val QuotaCyanDark = Color(0xFF004F58)
 val QuotaCyanContainer = Color(0xFF00363D)
 
+// Provider identity colours: the single source of truth for every surface
+// (Chronograph, Selected Pool Strip, Activity Board, previews, and widgets).
+val ProviderAgy = Color(0xFFF472B6)
+val ProviderOpenCode = Color(0xFFA78BFA)
+val ProviderGrok = Color(0xFF5CE196)
+val ProviderClaude = Color(0xFF5DC3F0)
+val ProviderUnknown = Color(0xFF94A3B8)
+
+fun providerHue(providerId: String?): Color = when (providerId?.lowercase()) {
+    "agy" -> ProviderAgy
+    "opencode", "opencode_go" -> ProviderOpenCode
+    "grok" -> ProviderGrok
+    "claude" -> ProviderClaude
+    else -> ProviderUnknown
+}
+
 // Dark Palette Foundation (Avant-Garde & Modern M3 Expressive)
 val SurfaceDark = Color(0xFF0B0F12)
 val SurfaceContainerLowest = Color(0xFF080C0E)
