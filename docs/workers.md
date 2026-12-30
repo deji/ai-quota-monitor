@@ -61,6 +61,10 @@ authors the stage comments and closes the issue. Never use `Closes`/`Fixes`/
 
 ## Deploy
 
+`~/code/ai-quota-monitor` is the production checkout: the collector LaunchAgent
+runs from it, and `restart-collector.sh` refuses to deploy unless it is on `main`
+with no tracked changes. Never develop there; do feature work in a worktree.
+
 After review is approved and the gates are green, the coordinator lands the
 change and deploys in the same turn:
 
