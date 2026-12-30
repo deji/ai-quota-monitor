@@ -108,13 +108,13 @@ object ActivityAggregator {
             )
         }
 
-        val peakDelta = rawCells.maxOfOrNull { it.totalDelta } ?: 0.0
+        val peakDelta = rawCells.filterNot { it.isFuture }.maxOfOrNull { it.totalDelta } ?: 0.0
         val cells = rawCells.map { cell -> quantize(cell, peakDelta) }
 
         val nonFutureCells = cells.filterNot { it.isFuture }
-        val activeCount = cells.count { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit }
-        val resetCount = cells.count { it.hasReset }
-        val wallHitCount = cells.count { it.hasWallHit }
+        val activeCount = nonFutureCells.count { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit }
+        val resetCount = nonFutureCells.count { it.hasReset }
+        val wallHitCount = nonFutureCells.count { it.hasWallHit }
         val defaultIndex = nonFutureCells
             .filter { it.totalDelta > 0.0 }
             .maxByOrNull { it.totalDelta }
@@ -132,7 +132,7 @@ object ActivityAggregator {
             resetCount = resetCount,
             wallHitCount = wallHitCount,
             defaultSelectedIndex = defaultIndex,
-            hasData = cells.any { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit },
+            hasData = nonFutureCells.any { it.totalDelta > 0.0 || it.hasReset || it.hasWallHit },
             selectedBucketId = cleanBucket,
             selectedProviderId = cleanProvider
         )
@@ -162,7 +162,8 @@ object ActivityAggregator {
             }
         }
 
-        val totalDelta = agyDelta + openCodeDelta + grokDelta + claudeDelta
+        // Sum the rounded parts, so a bin with use always has a provider to colour.
+        val totalDelta = listOf(agyDelta, openCodeDelta, grokDelta, claudeDelta).sumOf(::roundToTenth)
         val hasWallHit = bin.wallHits.any { it in relevantBucketIds }
         val hasReset = bin.resets.any { it in relevantBucketIds }
 

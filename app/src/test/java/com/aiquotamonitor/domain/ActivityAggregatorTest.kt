@@ -358,6 +358,8 @@ class ActivityAggregatorTest {
             board.cells.map { it.isFuture }
         )
         assertEquals("a future peak is not a default selection", 0, board.defaultSelectedIndex)
+        assertEquals("a future bin never sets the scale", 5.0, board.peakDelta, 0.001)
+        assertEquals(10, board.cells[0].agyDots)
     }
 
     @Test

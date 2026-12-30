@@ -498,7 +498,7 @@ private fun LedSpectrum(
             val maxLabelWidth = layouts.maxOf { it.size.width }.toFloat()
             val step = ceil((maxLabelWidth + gap) / columnWidth).toInt().coerceAtLeast(1)
             var previousRight = Float.NEGATIVE_INFINITY
-            (step / 2 until visibleCells.size step step).forEach { idx ->
+            (minOf(step / 2, visibleCells.lastIndex) until visibleCells.size step step).forEach { idx ->
                 val layout = layouts[idx]
                 val centerX = columnWidth * (idx + 0.5f)
                 val x = (centerX - layout.size.width / 2f)
