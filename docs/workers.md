@@ -64,6 +64,8 @@ authors the stage comments and closes the issue. Never use `Closes`/`Fixes`/
 `~/code/ai-quota-monitor` is the production checkout: the collector LaunchAgent
 runs from it, and `restart-collector.sh` refuses to deploy unless it is on `main`
 with no tracked changes. Never develop there; do feature work in a worktree.
+Every linked worktree keeps its git data in that checkout's `.git`, so never delete
+or move it while `git worktree list` shows others: relink them first (issue #61).
 
 After review is approved and the gates are green, the coordinator lands the
 change and deploys in the same turn:
