@@ -2,7 +2,6 @@ package com.aiquotamonitor.ui.theme
 
 import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.cbrt
@@ -86,13 +85,11 @@ class ProviderPaletteTest {
         assertEquals(Color(0xFF5CE196), ProviderGrok)
     }
 
+    /** Owner's choice (#65): Claude is pink, closest to coral, and AGY stays blue. */
     @Test
-    fun testAgyMovedOffTheOldSkyBlue() {
-        assertNotEquals(Color(0xFF38BDF8), ProviderAgy)
-        assertTrue(
-            "AGY must stay distinct from Claude's sky blue",
-            oklabDistance(ProviderAgy, ProviderClaude) >= 10.0
-        )
+    fun testClaudeIsPinkAndAgyStaysBlue() {
+        assertEquals(Color(0xFFF472B6), ProviderClaude)
+        assertEquals(Color(0xFF38BDF8), ProviderAgy)
     }
 
     @Test
