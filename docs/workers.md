@@ -88,6 +88,9 @@ change and deploys in the same turn:
   Tailscale `100.x` IP and not the main Wireless debugging connect port. Codes
   are single-use: try `adb pair` once per code and ask for a fresh one after
   any failure.
+- Android forgets a paired computer that has not connected for 7 days, which
+  probably caused the 2026-12-30 expiry. The owner can turn that off under
+  Developer options → Disable adb authorization timeout.
 - `No route to host` in the adb log while `arp -n` resolves the phone means a
   macOS Local Network block, not an expired pairing. `--wireless` restarts the
   adb server once for this (#46). If it still fails, the T3 server must be

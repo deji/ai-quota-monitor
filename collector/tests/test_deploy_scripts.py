@@ -333,6 +333,13 @@ class WirelessPairingTest(_DeployFixture):
         self.assertNotIn("kill-server", calls)
         self.assertIn(f"pair {self.PAIR_ADDR} {self.CODE}", calls)
 
+    def test_pairing_port_is_never_probed_with_adb_connect(self):
+        # Issue #67: adb retries a connect to the pairing port until the phone closes
+        # the pairing dialog, so the single-use code is wasted.
+        result = self._wireless()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(f"connect {self.PAIR_ADDR}", self._calls())
+
     def test_persistent_no_route_fails_before_prompting_for_code_or_pairing(self):
         result = self._wireless(STUB_NO_ROUTE_ALWAYS="1")
         self.assertNotEqual(result.returncode, 0)
