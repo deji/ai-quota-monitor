@@ -238,7 +238,7 @@ export AWK_GH_LOG="$TMP_ROOT/gh.log"
 
 # A stub that behaves like a GitHub 502 on `gh issue comment`: the call exits
 # non-zero, but the comment was recorded, so the next `gh issue view` shows it.
-# A retry that posted again is how avatar-3d #15 ended up with a stage twice.
+# A retry that posted again would leave the issue with a stage twice.
 FAIL_POST_BIN="$TMP_ROOT/bin-fail-post"
 mkdir -p "$FAIL_POST_BIN"
 cat > "$FAIL_POST_BIN/gh" <<'STUB'
@@ -277,10 +277,10 @@ write_fixture_conf() {
   _conf_dir=$1
   _ui_regex=${2:-}
   if [ -n "$_ui_regex" ]; then
-    printf 'AWK_KIT_VERSION="1.21.1"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
+    printf 'AWK_KIT_VERSION="1.21.2"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" "$_ui_regex" > "$_conf_dir/.agent-workflow.conf"
   else
-    printf 'AWK_KIT_VERSION="1.21.1"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
+    printf 'AWK_KIT_VERSION="1.21.2"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" > "$_conf_dir/.agent-workflow.conf"
   fi
 }
@@ -322,7 +322,7 @@ assert_log_lacks() {
 }
 
 # Copy only the kit's own hooks into a fixture. A repository's *.d checks may
-# need project files the fixture lacks (deji/agent-skills#118).
+# need project files the fixture lacks.
 copy_kit_hooks() {
   mkdir -p "$1/.githooks"
   cp "$REPO_ROOT/.githooks/commit-msg" "$REPO_ROOT/.githooks/pre-commit" \
@@ -855,7 +855,7 @@ expect_ok "commit-msg accepts a .invalid bot identity with a human Co-authored-b
   sh "$HOOK" "$repo_cm/msg.txt"
 
 # Claude Code's default co-author trailer names a shared no-reply mailbox, so it
-# is allowed (deji/agent-skills#68). It is an agent, so it never counts as the
+# is allowed. It is an agent, so it never counts as the
 # human owner a bot commit must name. Only that exact address is allowed.
 write_msg 'feat: human change
 
@@ -1974,7 +1974,7 @@ cat > "$TMP_ROOT/stats-issues.json" <<'JSON'
       {"createdAt": "2026-01-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
       {"createdAt": "2026-01-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`opencode-go/deepseek-v4.1-flash`, effort: `high`)_\n\nimpl"},
       {"createdAt": "2026-01-01T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nLooks good, APPROVED"},
-      {"createdAt": "2026-01-01T02:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\n- Test and docs lesson. Encoded: test, docs — scripts/test-workflow.sh\n- Bare issue lesson. Encoded: issue #12 — deji/agent-skills#12"}
+      {"createdAt": "2026-01-01T02:00:00Z", "body": "## [LESSONS]\n\n_Contributor: human_\n\n- Test and docs lesson. Encoded: test, docs — scripts/test-workflow.sh\n- Bare issue lesson. Encoded: issue #12 — example/widgets#12"}
     ]
   }
 ]
@@ -2116,7 +2116,7 @@ cat > "$TMP_ROOT/stats-fields-issues.json" <<'JSON'
 [
   {
     "number": 50,
-    "title": "Upgrade agent-workflow-kit in agent-evals",
+    "title": "Upgrade agent-workflow-kit in widgets",
     "closedAt": "2026-02-01T04:00:00Z",
     "comments": [
       {"createdAt": "2026-02-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
@@ -3972,7 +3972,7 @@ repo_pc_nul=$(new_repo pre-commit-nul) || {
 }
 install_repo_hooks "$repo_pc_nul"
 
-# a. Repro from deji/agent-evals#41: a.md has a local home path, b.md has NUL after byte 8000.
+# a. Repro: a.md has a local home path, b.md has NUL after byte 8000.
 printf '/%s/%s\n' 'Users' 'alice' > "$repo_pc_nul/a.md"
 write_nul_blob "$repo_pc_nul/b.md" ""
 run_in "$repo_pc_nul" git add a.md b.md
