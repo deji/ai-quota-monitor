@@ -1020,7 +1020,7 @@ PY
       check_commit_hashes "$FULL_COMMENT"
     fi
     # A GitHub 502 can still have posted the comment: a blind retry
-    # double-posted a stage on avatar-3d #15. Look for the exact composed body
+    # has double-posted a stage before. Look for the exact composed body
     # first, and treat an identical body that appears after a failed post as
     # success instead of posting it twice.
     # Attachments are appended to the stored body, so an exact match is not

@@ -237,7 +237,7 @@ COMMITS
 # Audit a new ref: every commit reachable from it that the destination is not
 # already known to hold. Only the remote-tracking refs of a remote that fetches
 # from the URL being pushed to ($2) say what the destination holds; a commit on
-# any other remote is unpublished there (deji/agent-skills#31). A remote whose
+# any other remote is unpublished there. A remote whose
 # name prefixes another's ("<r>/...") is skipped, since --remotes=<r> would also
 # match that other remote's refs. With no match the whole history is audited.
 check_unpublished() {
@@ -274,7 +274,7 @@ REMOTES
 # Scan every tag object a pushed ref points through: the header, tagger and
 # message go through the same commit-msg checks as commit messages. check_range
 # reads only commits, so a tag on an already-published commit would otherwise
-# publish its text unscanned (deji/agent-skills#59). A tag of a tag is scanned
+# publish its text unscanned. A tag of a tag is scanned
 # at every level; a missing object ends the walk and check_range refuses it.
 check_tag_objects() {
   tag_ref=$1
@@ -332,8 +332,8 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     continue
   fi
   # A ref must point at a commit (or a tag that peels to one): git rev-list
-  # lists nothing for a blob or tree, so it would pass every check unscanned
-  # (deji/agent-skills#32). A missing object falls through to check_range,
+  # lists nothing for a blob or tree, so it would pass every check unscanned.
+  # A missing object falls through to check_range,
   # which refuses what it cannot list.
   if git cat-file -e "$local_oid" 2>/dev/null &&
     ! git cat-file -e "${local_oid}^{commit}" 2>/dev/null; then
